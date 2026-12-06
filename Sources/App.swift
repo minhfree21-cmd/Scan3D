@@ -41,8 +41,8 @@ enum ScanMode: String, CaseIterable, Identifiable, Hashable {
 
     var accent: Color {
         switch self {
-        case .floorPlan: return Color(red: 0.25, green: 0.85, blue: 1.0)
-        case .space3D: return Color(red: 0.78, green: 0.45, blue: 1.0)
+        case .floorPlan: return accentYellow
+        case .space3D: return accentGreen
         }
     }
 
@@ -66,21 +66,24 @@ enum ScanMode: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-// MARK: - Phong cách kính trong (Liquid Glass)
+// MARK: - Phong cách kính trong (Liquid Glass) – tông xanh lá & vàng
+
+let accentGreen = Color(red: 0.30, green: 0.95, blue: 0.45)
+let accentYellow = Color(red: 1.0, green: 0.84, blue: 0.20)
 
 struct AppBackground: View {
     var body: some View {
         ZStack {
             Color.black
-            Circle().fill(Color(red: 0.55, green: 0.20, blue: 0.95))
+            Circle().fill(Color(red: 0.10, green: 0.75, blue: 0.30))
                 .frame(width: 420, height: 420).blur(radius: 120)
-                .offset(x: -140, y: -320).opacity(0.55)
-            Circle().fill(Color(red: 0.95, green: 0.25, blue: 0.60))
-                .frame(width: 360, height: 360).blur(radius: 120)
-                .offset(x: 170, y: -80).opacity(0.35)
-            Circle().fill(Color(red: 0.15, green: 0.55, blue: 1.0))
+                .offset(x: -140, y: -320).opacity(0.50)
+            Circle().fill(Color(red: 1.0, green: 0.80, blue: 0.10))
+                .frame(width: 340, height: 340).blur(radius: 120)
+                .offset(x: 170, y: -60).opacity(0.30)
+            Circle().fill(Color(red: 0.05, green: 0.55, blue: 0.35))
                 .frame(width: 400, height: 400).blur(radius: 130)
-                .offset(x: -60, y: 380).opacity(0.40)
+                .offset(x: -60, y: 380).opacity(0.45)
         }
         .ignoresSafeArea()
     }
