@@ -49,7 +49,7 @@ enum ScanMode: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    var supported: Bool {
+    @MainActor var supported: Bool {
         switch self {
         case .floorPlan: return RoomCaptureSession.isSupported
         case .frames: return ARWorldTrackingConfiguration.isSupported
@@ -106,7 +106,7 @@ struct HomeView: View {
                 .padding()
             }
             .background(appBackground.ignoresSafeArea())
-            .navigationTitle("Quét 3D")
+            .navigationTitle("Scan3D")
             .navigationDestination(for: ScanMode.self) { m in destination(m) }
             .navigationDestination(for: URL.self) { u in FolderView(folder: u) }
             .onAppear { folders = FileStore.listFolders() }
