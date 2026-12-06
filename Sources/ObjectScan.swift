@@ -36,17 +36,25 @@ final class ObjectScanModel: ObservableObject {
         cfg.checkpointDirectory = checkpointDir
         s.start(imagesDirectory: imagesDir, configuration: cfg)
         session = s
-        Task {
-            for await st in s.stateUpdates {
-                self.state = st
-                switch st {
-                case .completed:
-                    await self.reconstruct()
-                case .failed(let e):
-                    self.phase = .failed(e.localizedDescription)
-                default:
+        // Đọc trạng thái định kỳ (stateUpdates có thể bỏ lỡ trạng thái đầu tiên)
+        Task { [weak self] in
+            var last = ""
+            while let me = self, let s = me.session {
+                let st = s.state
+                let key = String(describing: st)
+                if key != last {
+                    last = key
+                    me.state = st
+                }
+                if case .completed = st {
+                    await me.reconstruct()
                     break
                 }
+                if case .failed(let e) = st {
+                    me.phase = .failed(e.localizedDescription)
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }
     }
