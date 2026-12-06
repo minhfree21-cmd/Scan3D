@@ -15,6 +15,7 @@ jobs:
           xcodebuild -version
       - name: Tao project
         run: |
+          swift Support/makeicon.swift Sources/Assets.xcassets/AppIcon.appiconset/icon.png
           brew install xcodegen
           xcodegen generate
       - name: Bien dich
