@@ -285,8 +285,14 @@ enum MeshColorizer {
             let o = (y * kf.w + x) * 3
             return SIMD3(Float(kf.rgb[o]), Float(kf.rgb[o + 1]), Float(kf.rgb[o + 2]))
         }
-        let c = px(x0, y0) * (1 - fx) * (1 - fy) + px(x0 + 1, y0) * fx * (1 - fy)
-            + px(x0, y0 + 1) * (1 - fx) * fy + px(x0 + 1, y0 + 1) * fx * fy
+        let w00: Float = (1 - fx) * (1 - fy)
+        let w10: Float = fx * (1 - fy)
+        let w01: Float = (1 - fx) * fy
+        let w11: Float = fx * fy
+        var c: SIMD3<Float> = px(x0, y0) * w00
+        c += px(x0 + 1, y0) * w10
+        c += px(x0, y0 + 1) * w01
+        c += px(x0 + 1, y0 + 1) * w11
         return SIMD3(UInt8(max(0, min(255, c.x))), UInt8(max(0, min(255, c.y))), UInt8(max(0, min(255, c.z))))
     }
 }
