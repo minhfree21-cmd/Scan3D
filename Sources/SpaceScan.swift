@@ -1,6 +1,297 @@
 import SwiftUI
 import ARKit
+import SceneKit
 import RealityKit
+
+// MARK: - Khung hình lưu lại để tô màu
+
+struct Keyframe {
+    let rgb: [UInt8]          // RGB, w*h*3
+    let w: Int
+    let h: Int
+    let depth: [Float]        // mét, dw*dh (có thể rỗng)
+    let dw: Int
+    let dh: Int
+    let fx: Float, fy: Float, cx: Float, cy: Float
+    let view: simd_float4x4   // thế giới -> camera
+    let pos: SIMD3<Float>
+}
+
+// MARK: - Bộ quét không gian (LiDAR)
+
+final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
+    let arView = ARView(frame: .zero)
+    @Published var areaM2: Float = 0
+    @Published var paused = false
+    @Published var keyframeCount = 0
+    private(set) var keyframes: [Keyframe] = []
+
+    private var lastKF = Date.distantPast
+    private var lastKFPos = SIMD3<Float>(repeating: 1000)
+    private var lastKFFwd = SIMD3<Float>(0, 0, -1)
+    private var busy = false
+    private var lastArea = Date.distantPast
+    private var running = false
+    private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
+    static let maxKeyframes = 200
+
+    override init() {
+        super.init()
+        arView.session.delegate = self
+        // Giữ kiểu lưới nhiều màu của RealityKit khi quét
+        arView.debugOptions.insert(.showSceneUnderstanding)
+    }
+
+    private var config: ARWorldTrackingConfiguration {
+        let c = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { c.sceneReconstruction = .mesh }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics.insert(.sceneDepth) }
+        return c
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        arView.session.run(config)
+    }
+
+    func togglePause() {
+        if paused {
+            arView.session.run(config)
+            paused = false
+        } else {
+            arView.session.pause()
+            paused = true
+        }
+    }
+
+    func stop() {
+        running = false
+        arView.session.pause()
+    }
+
+    // Mỗi khung hình camera
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        updateArea(frame)
+        guard !paused, !busy, keyframes.count < Self.maxKeyframes else { return }
+        guard case .normal = frame.camera.trackingState else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastKF) > 0.3 else { return }
+        let t = frame.camera.transform
+        let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let fwd = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+        let moved = simd_distance(pos, lastKFPos)
+        let turned = acos(min(1, max(-1, simd_dot(fwd, lastKFFwd)))) * 180 / .pi
+        guard moved > 0.12 || turned > 10 else { return }
+        lastKF = now
+        lastKFPos = pos
+        lastKFFwd = fwd
+        busy = true
+        let pb = frame.capturedImage
+        let dm = frame.sceneDepth?.depthMap
+        let K = frame.camera.intrinsics
+        let res = frame.camera.imageResolution
+        let view = t.inverse
+        queue.async { [weak self] in
+            let kf = SpaceScanner.makeKeyframe(pb: pb, depth: dm, K: K, res: res, view: view, pos: pos)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let kf = kf {
+                    self.keyframes.append(kf)
+                    self.keyframeCount = self.keyframes.count
+                }
+                self.busy = false
+            }
+        }
+    }
+
+    static func makeKeyframe(pb: CVPixelBuffer, depth: CVPixelBuffer?, K: simd_float3x3, res: CGSize,
+                             view: simd_float4x4, pos: SIMD3<Float>) -> Keyframe? {
+        guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let step = 4
+        let W = CVPixelBufferGetWidthOfPlane(pb, 0) / step
+        let H = CVPixelBufferGetHeightOfPlane(pb, 0) / step
+        guard W > 0, H > 0,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+              let cBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return nil }
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let cRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        let yp = yBase.assumingMemoryBound(to: UInt8.self)
+        let cp = cBase.assumingMemoryBound(to: UInt8.self)
+        var rgb = [UInt8](repeating: 0, count: W * H * 3)
+        for y in 0..<H {
+            for x in 0..<W {
+                let Y = Float(yp[(y * step) * yRow + x * step])
+                let ci = (y * step / 2) * cRow + (x * step / 2) * 2
+                let cb = Float(cp[ci]) - 128
+                let cr = Float(cp[ci + 1]) - 128
+                let r = Y + 1.402 * cr
+                let g = Y - 0.344136 * cb - 0.714136 * cr
+                let b = Y + 1.772 * cb
+                let o = (y * W + x) * 3
+                rgb[o] = UInt8(max(0, min(255, r)))
+                rgb[o + 1] = UInt8(max(0, min(255, g)))
+                rgb[o + 2] = UInt8(max(0, min(255, b)))
+            }
+        }
+        var dvals: [Float] = []
+        var dw = 0, dh = 0
+        if let d = depth {
+            CVPixelBufferLockBaseAddress(d, .readOnly)
+            dw = CVPixelBufferGetWidth(d)
+            dh = CVPixelBufferGetHeight(d)
+            let row = CVPixelBufferGetBytesPerRow(d)
+            if let base = CVPixelBufferGetBaseAddress(d) {
+                dvals = [Float](repeating: 0, count: dw * dh)
+                for y in 0..<dh {
+                    let p = base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)
+                    for x in 0..<dw { dvals[y * dw + x] = p[x] }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(d, .readOnly)
+        }
+        let sx = Float(W) / Float(res.width)
+        let sy = Float(H) / Float(res.height)
+        return Keyframe(rgb: rgb, w: W, h: H, depth: dvals, dw: dw, dh: dh,
+                        fx: K[0][0] * sx, fy: K[1][1] * sy, cx: K[2][0] * sx, cy: K[2][1] * sy,
+                        view: view, pos: pos)
+    }
+
+    /// Ước tính diện tích sàn (m²) từ các tam giác nằm ngang phía dưới.
+    private func updateArea(_ frame: ARFrame) {
+        guard Date().timeIntervalSince(lastArea) > 1 else { return }
+        lastArea = Date()
+        let camY = frame.camera.transform.columns.3.y
+        var area: Float = 0
+        for case let a as ARMeshAnchor in frame.anchors {
+            let g = a.geometry
+            let v = g.vertices
+            let f = g.faces
+            guard f.indexCountPerPrimitive == 3 else { continue }
+            let vb = v.buffer.contents()
+            let fb = f.buffer.contents()
+            let t = a.transform
+            for fi in 0..<f.count {
+                var p = [SIMD3<Float>](repeating: .zero, count: 3)
+                for k in 0..<3 {
+                    let ip = fb.advanced(by: (fi * 3 + k) * f.bytesPerIndex)
+                    let idx = f.bytesPerIndex == 4
+                        ? Int(ip.assumingMemoryBound(to: UInt32.self).pointee)
+                        : Int(ip.assumingMemoryBound(to: UInt16.self).pointee)
+                    let vp = vb.advanced(by: v.offset + v.stride * idx).assumingMemoryBound(to: Float.self)
+                    let w = t * SIMD4<Float>(vp[0], vp[1], vp[2], 1)
+                    p[k] = SIMD3(w.x, w.y, w.z)
+                }
+                let c = simd_cross(p[1] - p[0], p[2] - p[0])
+                let len = simd_length(c)
+                if len > 0, abs(c.y) / len > 0.9, p[0].y < camY - 0.6 { area += len / 2 }
+            }
+        }
+        areaM2 = area
+    }
+
+    /// Gom lưới của tất cả anchor thành 1 lưới (mét, toạ độ thế giới).
+    func buildMesh() -> ColoredMesh {
+        var mesh = ColoredMesh()
+        guard let anchors = arView.session.currentFrame?.anchors else { return mesh }
+        for case let a as ARMeshAnchor in anchors {
+            let g = a.geometry
+            let v = g.vertices
+            let nrm = g.normals
+            let f = g.faces
+            guard f.indexCountPerPrimitive == 3 else { continue }
+            let base = UInt32(mesh.positions.count)
+            let t = a.transform
+            let rot = simd_float3x3(SIMD3(t.columns.0.x, t.columns.0.y, t.columns.0.z),
+                                    SIMD3(t.columns.1.x, t.columns.1.y, t.columns.1.z),
+                                    SIMD3(t.columns.2.x, t.columns.2.y, t.columns.2.z))
+            let vb = v.buffer.contents()
+            let nb = nrm.buffer.contents()
+            for i in 0..<v.count {
+                let vp = vb.advanced(by: v.offset + v.stride * i).assumingMemoryBound(to: Float.self)
+                let w = t * SIMD4<Float>(vp[0], vp[1], vp[2], 1)
+                mesh.positions.append(SIMD3(w.x, w.y, w.z))
+                let np = nb.advanced(by: nrm.offset + nrm.stride * i).assumingMemoryBound(to: Float.self)
+                let n = rot * SIMD3<Float>(np[0], np[1], np[2])
+                let l = simd_length(n)
+                mesh.normals.append(l > 0 ? n / l : SIMD3(0, 1, 0))
+            }
+            let fb = f.buffer.contents()
+            for k in 0..<(f.count * 3) {
+                let ip = fb.advanced(by: k * f.bytesPerIndex)
+                let idx = f.bytesPerIndex == 4
+                    ? ip.assumingMemoryBound(to: UInt32.self).pointee
+                    : UInt32(ip.assumingMemoryBound(to: UInt16.self).pointee)
+                mesh.indices.append(base + idx)
+            }
+        }
+        return mesh
+    }
+}
+
+// MARK: - Tô màu lưới từ các khung hình camera
+
+enum MeshColorizer {
+    static func colorize(_ mesh: inout ColoredMesh, keyframes: [Keyframe], progress: (Double) -> Void) {
+        let n = mesh.positions.count
+        var colors = [SIMD3<UInt8>](repeating: SIMD3(170, 170, 170), count: n)
+        let chunk = max(1, n / 50)
+        for i in 0..<n {
+            let p = mesh.positions[i]
+            let nor = mesh.normals[i]
+            var best = -1
+            var bestScore = Float.greatestFiniteMagnitude
+            var bu: Float = 0, bv: Float = 0
+            for (k, kf) in keyframes.enumerated() {
+                let pc = kf.view * SIMD4<Float>(p.x, p.y, p.z, 1)
+                let z = -pc.z
+                if z < 0.1 || z > 5 { continue }
+                let u = kf.fx * pc.x / z + kf.cx
+                let v = kf.fy * (-pc.y) / z + kf.cy
+                if u < 0 || v < 0 || u >= Float(kf.w - 1) || v >= Float(kf.h - 1) { continue }
+                let toCam = simd_normalize(kf.pos - p)
+                let facing = simd_dot(nor, toCam)
+                if facing < 0.15 { continue }
+                if kf.dw > 0 {
+                    let du = min(kf.dw - 1, Int(u * Float(kf.dw) / Float(kf.w)))
+                    let dv = min(kf.dh - 1, Int(v * Float(kf.dh) / Float(kf.h)))
+                    let d = kf.depth[dv * kf.dw + du]
+                    if d > 0 && abs(d - z) > 0.05 + 0.03 * z { continue }
+                }
+                let ex = u / Float(kf.w) - 0.5, ey = v / Float(kf.h) - 0.5
+                let score = z * (1 + 2.5 * (ex * ex + ey * ey)) / facing
+                if score < bestScore {
+                    bestScore = score
+                    best = k
+                    bu = u
+                    bv = v
+                }
+            }
+            if best >= 0 {
+                colors[i] = sample(keyframes[best], bu, bv)
+            }
+            if i % chunk == 0 { progress(Double(i) / Double(n)) }
+        }
+        mesh.colors = colors
+        progress(1)
+    }
+
+    private static func sample(_ kf: Keyframe, _ u: Float, _ v: Float) -> SIMD3<UInt8> {
+        let x0 = Int(u), y0 = Int(v)
+        let fx = u - Float(x0), fy = v - Float(y0)
+        func px(_ x: Int, _ y: Int) -> SIMD3<Float> {
+            let o = (y * kf.w + x) * 3
+            return SIMD3(Float(kf.rgb[o]), Float(kf.rgb[o + 1]), Float(kf.rgb[o + 2]))
+        }
+        let c = px(x0, y0) * (1 - fx) * (1 - fy) + px(x0 + 1, y0) * fx * (1 - fy)
+            + px(x0, y0 + 1) * (1 - fx) * fy + px(x0 + 1, y0 + 1) * fx * fy
+        return SIMD3(UInt8(max(0, min(255, c.x))), UInt8(max(0, min(255, c.y))), UInt8(max(0, min(255, c.z))))
+    }
+}
+
+// MARK: - Giao diện quét
 
 struct ARViewContainer: UIViewRepresentable {
     let view: ARView
@@ -8,126 +299,138 @@ struct ARViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: ARView, context: Context) {}
 }
 
-// MARK: - Không gian 3D (lưới LiDAR)
-
-final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
-    let arView = ARView(frame: .zero)
-    @Published var faceCount = 0
-    private var lastUpdate = Date.distantPast
-    private var running = false
-
-    func start() {
-        guard !running, ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { return }
-        running = true
-        let cfg = ARWorldTrackingConfiguration()
-        cfg.sceneReconstruction = .mesh
-        arView.debugOptions.insert(.showSceneUnderstanding)
-        arView.session.delegate = self
-        arView.session.run(cfg)
-    }
-
-    func stop() {
-        guard running else { return }
-        running = false
-        arView.session.pause()
-    }
-
-    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) { refresh(session) }
-    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) { refresh(session) }
-
-    private func refresh(_ session: ARSession) {
-        guard Date().timeIntervalSince(lastUpdate) > 0.5 else { return }
-        lastUpdate = Date()
-        let n = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor }
-            .reduce(0) { $0 + $1.geometry.faces.count } ?? 0
-        DispatchQueue.main.async { self.faceCount = n }
-    }
-
-    /// Lấy toàn bộ tam giác (mét, toạ độ thế giới).
-    func triangles() -> [SIMD3<Float>] {
-        guard let anchors = arView.session.currentFrame?.anchors.compactMap({ $0 as? ARMeshAnchor }) else { return [] }
-        var out: [SIMD3<Float>] = []
-        for a in anchors {
-            let g = a.geometry
-            let v = g.vertices
-            let f = g.faces
-            guard f.indexCountPerPrimitive == 3 else { continue }
-            let vbase = v.buffer.contents()
-            let fbase = f.buffer.contents()
-            out.reserveCapacity(out.count + f.count * 3)
-            for fi in 0..<f.count {
-                for k in 0..<3 {
-                    let ip = fbase.advanced(by: (fi * 3 + k) * f.bytesPerIndex)
-                    let idx = f.bytesPerIndex == 4
-                        ? Int(ip.assumingMemoryBound(to: UInt32.self).pointee)
-                        : Int(ip.assumingMemoryBound(to: UInt16.self).pointee)
-                    guard idx < v.count else { continue }
-                    let vp = vbase.advanced(by: v.offset + v.stride * idx).assumingMemoryBound(to: Float.self)
-                    let w = a.transform * SIMD4<Float>(vp[0], vp[1], vp[2], 1)
-                    out.append(SIMD3(w.x, w.y, w.z))
-                }
-            }
-        }
-        return out
-    }
-}
-
 struct SpaceScanView: View {
+    enum Phase { case scanning, processing, done(URL) }
+
     @StateObject private var scanner = SpaceScanner()
-    @State private var saving = false
-    @State private var result: URL?
+    @Environment(\.dismiss) private var dismiss
+    @State private var phase: Phase = .scanning
+    @State private var progress: Double = 0
+    @State private var stepText = "Đang chuẩn bị…"
+    @State private var previewGeo: SCNGeometry?
     @State private var errorText: String?
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-                ARViewContainer(view: scanner.arView).ignoresSafeArea()
-            } else {
-                Text("Máy không hỗ trợ quét không gian (cần LiDAR).")
+        Group {
+            switch phase {
+            case .scanning: scanningScreen
+            case .processing: processingScreen
+            case .done(let folder): ModelViewerScreen(folder: folder)
             }
-            VStack(spacing: 10) {
-                Text(errorText ?? "Quét chậm khắp không gian · \(scanner.faceCount) tam giác")
-                    .font(.footnote)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                if saving {
-                    ProgressView("Đang lưu lưới 3D…")
-                        .padding()
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                } else {
-                    Button { save() } label: {
-                        Text("Xong & lưu").font(.headline).frame(maxWidth: .infinity).padding()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .clipShape(Capsule())
-                }
-            }
-            .padding(24)
         }
-        .navigationTitle("Không gian 3D")
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(isScanning ? .hidden : .visible, for: .navigationBar)
         .onAppear { scanner.start() }
         .onDisappear { scanner.stop() }
-        .navigationDestination(item: $result) { url in ModelViewerScreen(url: url) }
     }
 
-    private func save() {
-        let tris = scanner.triangles()
-        guard !tris.isEmpty else {
-            errorText = "Chưa có dữ liệu, quét thêm rồi bấm lại"
+    private var isScanning: Bool {
+        if case .scanning = phase { return true }
+        if case .processing = phase { return true }
+        return false
+    }
+
+    private var scanningScreen: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            ARViewContainer(view: scanner.arView).ignoresSafeArea()
+
+            VStack {
+                HStack(alignment: .top) {
+                    IslandPill(text: String(format: "≈ %.0f m²", scanner.areaM2),
+                               tint: Color(red: 0.4, green: 0.95, blue: 0.6),
+                               systemName: "square.dashed")
+                    Spacer()
+                    GlassCircleButton(systemName: "xmark", size: 48) { dismiss() }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+
+                if let e = errorText {
+                    IslandPill(text: e, tint: .orange, systemName: "exclamationmark.triangle.fill")
+                        .padding(.top, 8)
+                }
+                Spacer()
+
+                HStack {
+                    IslandPill(text: "\(scanner.keyframeCount) ảnh", tint: .white.opacity(0.85), systemName: "camera.fill")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button { scanner.togglePause() } label: {
+                        ZStack {
+                            Circle().stroke(Color.white, lineWidth: 5).frame(width: 84, height: 84)
+                            Image(systemName: scanner.paused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 30, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: 92, height: 92)
+                        .glass(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    GlassCapsuleButton(title: "Hoàn tất", systemName: "checkmark",
+                                       tint: Color(red: 0.75, green: 0.6, blue: 1.0)) { finish() }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    private var processingScreen: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 0) {
+                if let g = previewGeo {
+                    MeshSceneView(geometry: g).frame(maxHeight: .infinity)
+                } else {
+                    Spacer()
+                }
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text(stepText).font(.system(.headline, design: .rounded))
+                        Spacer()
+                        Text("\(Int(progress * 100))%")
+                            .font(.system(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(Color(red: 0.75, green: 0.6, blue: 1.0))
+                    }
+                    ProgressView(value: progress)
+                        .tint(Color(red: 0.75, green: 0.6, blue: 1.0))
+                    Text("Giữ Scan3D mở khi đang xử lý")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.6))
+                }
+                .padding(22)
+                .glass(RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .padding(16)
+            }
+        }
+    }
+
+    private func finish() {
+        let mesh = scanner.buildMesh()
+        guard !mesh.indices.isEmpty else {
+            errorText = "Chưa có lưới, quét thêm"
             return
         }
-        saving = true
+        let kfs = scanner.keyframes
         scanner.stop()
+        previewGeo = mesh.scnGeometry(normalColors: true)
+        stepText = "Đang tô màu…"
+        progress = 0
+        phase = .processing
         Task.detached(priority: .userInitiated) {
+            var mesh = mesh
+            MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
+                Task { @MainActor in progress = p * 0.85 }
+            }
+            await MainActor.run { stepText = "Đang lưu file…" }
             let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
-            let obj = folder.appendingPathComponent("KhongGian.obj")
-            let stl = folder.appendingPathComponent("KhongGian.stl")
-            try? MeshIO.writeOBJ(tris, to: obj)
-            try? MeshIO.writeSTL(tris, to: stl)
+            try? PLYIO.write(mesh, to: folder.appendingPathComponent("Model.ply"))
+            await MainActor.run { progress = 0.92 }
+            try? mesh.writeOBJ(to: folder.appendingPathComponent("Model.obj"))
+            try? MeshIO.writeSTL(mesh.triangleSoup(), to: folder.appendingPathComponent("Model.stl"))
             await MainActor.run {
-                saving = false
-                result = obj
+                progress = 1
+                phase = .done(folder)
             }
         }
     }
