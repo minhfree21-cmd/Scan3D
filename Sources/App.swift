@@ -1,6 +1,5 @@
 import SwiftUI
 import RoomPlan
-import RealityKit
 import ARKit
 import QuickLook
 
@@ -13,49 +12,51 @@ struct Scan3DApp: App {
     }
 }
 
-// MARK: - 5 chế độ
+// MARK: - Chế độ quét
 
 enum ScanMode: String, CaseIterable, Identifiable, Hashable {
-    case floorPlan, frames, file3D, space3D, object3D
+    case floorPlan, space3D
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .floorPlan: return "Sơ đồ tầng"
-        case .frames: return "Xem từng khung hình"
-        case .file3D: return "Tệp 3D"
         case .space3D: return "Không gian 3D"
-        case .object3D: return "Vật thể 3D"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .floorPlan: return "Kích thước tường · PDF · DXF"
+        case .space3D: return "Lưới 3D có màu · PLY · OBJ · STL"
         }
     }
 
     var icon: String {
         switch self {
         case .floorPlan: return "square.split.bottomrightquarter"
-        case .frames: return "figure.walk"
-        case .file3D: return "square.and.arrow.down"
-        case .space3D: return "cube"
-        case .object3D: return "chair"
+        case .space3D: return "cube.transparent"
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .floorPlan: return Color(red: 0.25, green: 0.85, blue: 1.0)
+        case .space3D: return Color(red: 0.78, green: 0.45, blue: 1.0)
         }
     }
 
     var folderPrefix: String {
         switch self {
         case .floorPlan: return "Phong"
-        case .frames: return "KhungHinh"
-        case .file3D: return "Tep"
         case .space3D: return "KhongGian"
-        case .object3D: return "Vat"
         }
     }
 
     @MainActor var supported: Bool {
         switch self {
         case .floorPlan: return RoomCaptureSession.isSupported
-        case .frames: return ARWorldTrackingConfiguration.isSupported
-        case .file3D: return true
         case .space3D: return ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
-        case .object3D: return ObjectCaptureSession.isSupported
         }
     }
 
@@ -65,84 +66,223 @@ enum ScanMode: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-let appBackground = Color(red: 0.08, green: 0.08, blue: 0.10)
-let cardIndigo = Color(red: 0.22, green: 0.20, blue: 0.68)
-let tileColor = Color(red: 0.13, green: 0.13, blue: 0.15)
+// MARK: - Phong cách kính trong (Liquid Glass)
+
+struct AppBackground: View {
+    var body: some View {
+        ZStack {
+            Color.black
+            Circle().fill(Color(red: 0.55, green: 0.20, blue: 0.95))
+                .frame(width: 420, height: 420).blur(radius: 120)
+                .offset(x: -140, y: -320).opacity(0.55)
+            Circle().fill(Color(red: 0.95, green: 0.25, blue: 0.60))
+                .frame(width: 360, height: 360).blur(radius: 120)
+                .offset(x: 170, y: -80).opacity(0.35)
+            Circle().fill(Color(red: 0.15, green: 0.55, blue: 1.0))
+                .frame(width: 400, height: 400).blur(radius: 130)
+                .offset(x: -60, y: 380).opacity(0.40)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func glass<S: Shape>(_ shape: S) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: shape)
+        } else {
+            self.background(.ultraThinMaterial, in: shape)
+                .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 1))
+        }
+        #else
+        self.background(.ultraThinMaterial, in: shape)
+            .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 1))
+        #endif
+    }
+}
+
+struct GlassCircleButton: View {
+    let systemName: String
+    var size: CGFloat = 52
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: size * 0.38, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glass(Circle())
+    }
+}
+
+struct GlassCapsuleButton: View {
+    let title: String
+    var systemName: String? = nil
+    var tint: Color = .white
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if let s = systemName { Image(systemName: s) }
+                Text(title)
+            }
+            .font(.headline)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 22).padding(.vertical, 15)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glass(Capsule())
+    }
+}
+
+/// Viên thông tin dạng "Dynamic Island": nền đen, chữ màu nhấn.
+struct IslandPill: View {
+    let text: String
+    var tint: Color = .white
+    var systemName: String? = nil
+    var body: some View {
+        HStack(spacing: 8) {
+            if let s = systemName { Image(systemName: s).foregroundStyle(tint) }
+            Text(text).foregroundStyle(tint)
+        }
+        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+        .monospacedDigit()
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Capsule().fill(Color.black.opacity(0.85)))
+        .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 1))
+    }
+}
 
 // MARK: - Màn hình chính
 
 struct HomeView: View {
     @State private var folders: [URL] = []
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 3)
+    @State private var renameTarget: URL?
+    @State private var newName = ""
+    @State private var deleteTarget: URL?
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+            ZStack {
+                AppBackground()
+                ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        Text("Bạn muốn tạo gì?")
-                            .font(.title2.bold())
-                            .foregroundStyle(Color(red: 0.88, green: 0.87, blue: 1))
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(ScanMode.allCases) { m in
-                                NavigationLink(value: m) { ModeTile(mode: m) }
-                                    .buttonStyle(.plain)
+                        Text("Bạn muốn quét gì?")
+                            .font(.system(.title3, design: .rounded).weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .padding(.top, 4)
+
+                        ForEach(ScanMode.allCases) { m in
+                            NavigationLink(value: m) { ModeCard(mode: m) }
+                                .buttonStyle(.plain)
+                        }
+
+                        HStack {
+                            Text("Bản quét của bạn")
+                                .font(.system(.title3, design: .rounded).weight(.bold))
+                            Spacer()
+                            if !folders.isEmpty {
+                                IslandPill(text: "\(folders.count)", tint: .white.opacity(0.8))
                             }
                         }
-                    }
-                    .padding(20)
-                    .background(cardIndigo, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .padding(.top, 10)
 
-                    Text("Bản quét của bạn").font(.headline)
-                    if folders.isEmpty {
-                        Text("Chưa có bản quét nào. Chọn một mục ở trên để bắt đầu.")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                        if folders.isEmpty {
+                            Text("Chưa có bản quét nào.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(18)
+                                .glass(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        }
+                        ForEach(folders, id: \.self) { f in
+                            NavigationLink(value: f) { FolderRow(folder: f) }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button { newName = FileStore.name(f); renameTarget = f } label: {
+                                        Label("Đổi tên", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) { deleteTarget = f } label: {
+                                        Label("Xóa", systemImage: "trash")
+                                    }
+                                }
+                        }
                     }
-                    ForEach(folders, id: \.self) { f in
-                        NavigationLink(value: f) { FolderRow(folder: f) }
-                            .buttonStyle(.plain)
-                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 30)
                 }
-                .padding()
             }
-            .background(appBackground.ignoresSafeArea())
             .navigationTitle("Scan3D")
-            .navigationDestination(for: ScanMode.self) { m in destination(m) }
-            .navigationDestination(for: URL.self) { u in FolderView(folder: u) }
+            .navigationDestination(for: ScanMode.self) { m in
+                switch m {
+                case .floorPlan: RoomScanView()
+                case .space3D: SpaceScanView()
+                }
+            }
+            .navigationDestination(for: URL.self) { u in
+                if ScanMode.from(folder: u) == .space3D {
+                    ModelViewerScreen(folder: u)
+                } else {
+                    FolderView(folder: u)
+                }
+            }
             .onAppear { folders = FileStore.listFolders() }
-        }
-    }
-
-    @ViewBuilder
-    private func destination(_ m: ScanMode) -> some View {
-        switch m {
-        case .floorPlan: RoomScanView()
-        case .frames: FrameScanView()
-        case .file3D: FileImportView()
-        case .space3D: SpaceScanView()
-        case .object3D: ObjectScanView()
+            .alert("Đổi tên bản quét", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
+                TextField("Tên", text: $newName)
+                Button("Lưu") {
+                    if let f = renameTarget { FileStore.setName(newName, folder: f) }
+                    renameTarget = nil
+                    folders = FileStore.listFolders()
+                }
+                Button("Hủy", role: .cancel) { renameTarget = nil }
+            }
+            .confirmationDialog("Xóa bản quét này? Không khôi phục được.",
+                                isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+                                titleVisibility: .visible) {
+                Button("Xóa", role: .destructive) {
+                    if let f = deleteTarget { try? FileManager.default.removeItem(at: f) }
+                    deleteTarget = nil
+                    folders = FileStore.listFolders()
+                }
+            }
         }
     }
 }
 
-struct ModeTile: View {
+struct ModeCard: View {
     let mode: ScanMode
     var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: mode.icon)
-                .font(.system(size: 26, weight: .regular))
-                .frame(height: 32)
-            Text(mode.title)
-                .font(.footnote.bold())
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .minimumScaleFactor(0.8)
+        HStack(spacing: 18) {
+            ZStack {
+                Circle().fill(mode.accent.opacity(0.22))
+                Image(systemName: mode.icon)
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(mode.accent)
+            }
+            .frame(width: 66, height: 66)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(mode.title)
+                    .font(.system(.title2, design: .rounded).weight(.bold))
+                    .foregroundStyle(.white)
+                Text(mode.supported ? mode.subtitle : "Máy không hỗ trợ (cần LiDAR)")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "arrow.right")
+                .font(.headline)
+                .foregroundStyle(.white.opacity(0.8))
+                .frame(width: 38, height: 38)
+                .background(Circle().fill(Color.white.opacity(0.12)))
         }
-        .foregroundStyle(Color(red: 0.90, green: 0.89, blue: 1))
-        .frame(maxWidth: .infinity, minHeight: 104)
-        .padding(.horizontal, 4)
-        .background(tileColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .opacity(mode.supported ? 1 : 0.4)
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .glass(RoundedRectangle(cornerRadius: 30, style: .continuous))
     }
 }
 
@@ -153,76 +293,92 @@ struct FolderRow: View {
         HStack(spacing: 14) {
             Image(systemName: mode?.icon ?? "folder")
                 .font(.title3)
-                .frame(width: 44, height: 44)
-                .background(cardIndigo.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(mode?.accent ?? .white)
+                .frame(width: 46, height: 46)
+                .background(Circle().fill((mode?.accent ?? .white).opacity(0.18)))
             VStack(alignment: .leading, spacing: 3) {
-                Text(mode?.title ?? folder.lastPathComponent).font(.body.bold())
-                Text(FileStore.dateText(folder)).font(.caption).foregroundStyle(.secondary)
+                Text(FileStore.name(folder))
+                    .font(.system(.body, design: .rounded).weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("\(mode?.title ?? "") · \(FileStore.dateText(folder))")
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
             }
             Spacer()
-            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4))
         }
-        .padding(12)
-        .background(tileColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(14)
+        .glass(RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }
 
-// MARK: - Thư mục 1 bản quét
+// MARK: - Thư mục sơ đồ tầng
 
 struct FolderView: View {
     let folder: URL
     @State private var files: [URL] = []
     @State private var preview: URL?
-    @State private var confirmDelete = false
-    @Environment(\.dismiss) private var dismiss
-
-    private let models = ["stl", "obj", "usdz", "ply"]
+    @State private var title = ""
+    @State private var renaming = false
+    @State private var newName = ""
 
     var body: some View {
-        List {
-            if ScanMode.from(folder: folder) == .frames {
-                NavigationLink {
-                    FrameGalleryView(folder: folder)
-                } label: {
-                    Label("Xem từng khung hình", systemImage: "photo.on.rectangle")
-                }
-            }
-            Section("File") {
-                ForEach(files.filter { $0.pathExtension.lowercased() != "jpg" && $0.pathExtension.lowercased() != "json" }, id: \.self) { f in
-                    if models.contains(f.pathExtension.lowercased()) {
-                        NavigationLink {
-                            ModelViewerScreen(url: f)
-                        } label: {
-                            Label(f.lastPathComponent, systemImage: "cube")
-                        }
-                    } else {
+        ZStack {
+            AppBackground()
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(files, id: \.self) { f in
                         Button { preview = f } label: {
-                            Label(f.lastPathComponent, systemImage: "doc")
+                            HStack(spacing: 12) {
+                                Image(systemName: icon(f)).font(.title3).frame(width: 30)
+                                Text(f.lastPathComponent).font(.body.weight(.medium))
+                                Spacer()
+                                Image(systemName: "eye").foregroundStyle(.white.opacity(0.5))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(16)
+                            .glass(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         }
+                        .buttonStyle(.plain)
+                    }
+                    if !files.isEmpty {
+                        ShareLink(items: files) {
+                            Label("Gửi tất cả file", systemImage: "square.and.arrow.up")
+                                .font(.headline).foregroundStyle(.white)
+                                .padding(.horizontal, 22).padding(.vertical, 15)
+                                .glass(Capsule())
+                        }
+                        .padding(.top, 8)
                     }
                 }
-            }
-            if !files.isEmpty {
-                Section {
-                    ShareLink(items: files) {
-                        Label("Gửi tất cả file", systemImage: "square.and.arrow.up")
-                    }
-                }
-            }
-            Section {
-                Button(role: .destructive) { confirmDelete = true } label: {
-                    Label("Xóa bản quét này", systemImage: "trash")
-                }
+                .padding(20)
             }
         }
-        .navigationTitle(ScanMode.from(folder: folder)?.title ?? folder.lastPathComponent)
-        .quickLookPreview($preview)
-        .onAppear { files = FileStore.files(in: folder) }
-        .confirmationDialog("Xóa bản quét này? Không khôi phục được.", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Xóa", role: .destructive) {
-                try? FileManager.default.removeItem(at: folder)
-                dismiss()
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { newName = title; renaming = true } label: { Image(systemName: "pencil") }
             }
+        }
+        .quickLookPreview($preview)
+        .onAppear {
+            files = FileStore.files(in: folder)
+            title = FileStore.name(folder)
+        }
+        .alert("Đổi tên bản quét", isPresented: $renaming) {
+            TextField("Tên", text: $newName)
+            Button("Lưu") { FileStore.setName(newName, folder: folder); title = FileStore.name(folder) }
+            Button("Hủy", role: .cancel) {}
+        }
+    }
+
+    private func icon(_ f: URL) -> String {
+        switch f.pathExtension.lowercased() {
+        case "pdf": return "doc.richtext"
+        case "dxf": return "ruler"
+        case "usdz": return "cube"
+        default: return "doc"
         }
     }
 }
@@ -244,8 +400,11 @@ enum FileStore {
 
     static func files(in folder: URL) -> [URL] {
         let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
-        return items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return items.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
+                && $0.lastPathComponent != "name.txt"
+        }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     /// Các thư mục bản quét có file, mới nhất lên đầu.
@@ -259,6 +418,20 @@ enum FileStore {
         .sorted { stamp($0) > stamp($1) }
     }
 
+    static func name(_ folder: URL) -> String {
+        if let s = try? String(contentsOf: folder.appendingPathComponent("name.txt"), encoding: .utf8) {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { return t }
+        }
+        return "\(ScanMode.from(folder: folder)?.title ?? "Bản quét") \(dateText(folder))"
+    }
+
+    static func setName(_ name: String, folder: URL) {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        try? t.write(to: folder.appendingPathComponent("name.txt"), atomically: true, encoding: .utf8)
+    }
+
     static func stamp(_ folder: URL) -> String {
         let parts = folder.lastPathComponent.split(separator: "-")
         return parts.count >= 3 ? "\(parts[parts.count - 2])\(parts[parts.count - 1])" : folder.lastPathComponent
@@ -268,7 +441,7 @@ enum FileStore {
         let s = stamp(folder)
         guard s.count == 14 else { return folder.lastPathComponent }
         let c = Array(s)
-        return "\(String(c[6...7]))/\(String(c[4...5]))/\(String(c[0...3]))  \(String(c[8...9])):\(String(c[10...11]))"
+        return "\(String(c[6...7]))/\(String(c[4...5])) \(String(c[8...9])):\(String(c[10...11]))"
     }
 }
 
