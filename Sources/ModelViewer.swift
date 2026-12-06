@@ -17,6 +17,83 @@ struct ColoredMesh {
         return (mx - mn) * 1000
     }
 
+    /// Gộp các đỉnh trùng nhau (giữa các mảnh lưới) theo lưới 2 mm.
+    mutating func weld(cell: Float = 0.002) {
+        var map: [SIMD3<Int32>: UInt32] = [:]
+        map.reserveCapacity(positions.count)
+        var newPos: [SIMD3<Float>] = []
+        var newNor: [SIMD3<Float>] = []
+        var remap = [UInt32](repeating: 0, count: positions.count)
+        newPos.reserveCapacity(positions.count)
+        for i in 0..<positions.count {
+            let p = positions[i]
+            let key = SIMD3<Int32>(Int32((p.x / cell).rounded()), Int32((p.y / cell).rounded()), Int32((p.z / cell).rounded()))
+            if let j = map[key] {
+                remap[i] = j
+                if i < normals.count { newNor[Int(j)] += normals[i] }
+            } else {
+                let j = UInt32(newPos.count)
+                map[key] = j
+                remap[i] = j
+                newPos.append(p)
+                newNor.append(i < normals.count ? normals[i] : SIMD3(0, 1, 0))
+            }
+        }
+        var newIdx: [UInt32] = []
+        newIdx.reserveCapacity(indices.count)
+        var k = 0
+        while k + 2 < indices.count {
+            let a = remap[Int(indices[k])], b = remap[Int(indices[k + 1])], c = remap[Int(indices[k + 2])]
+            if a != b && b != c && a != c { newIdx.append(a); newIdx.append(b); newIdx.append(c) }
+            k += 3
+        }
+        positions = newPos
+        normals = newNor.map { n in
+            let l = simd_length(n)
+            return l > 0 ? n / l : SIMD3<Float>(0, 1, 0)
+        }
+        indices = newIdx
+        colors = []
+    }
+
+    /// Xóa các mảnh lưới rời nhỏ (bụi, nhiễu bay lơ lửng).
+    mutating func removeSmallPieces(minTriangles: Int = 300) {
+        let n = positions.count
+        guard n > 0 else { return }
+        var parent = [Int32](0..<Int32(n))
+        func find(_ x: Int32) -> Int32 {
+            var r = x
+            while parent[Int(r)] != r { r = parent[Int(r)] }
+            var y = x
+            while parent[Int(y)] != r { let nx = parent[Int(y)]; parent[Int(y)] = r; y = nx }
+            return r
+        }
+        var k = 0
+        while k + 2 < indices.count {
+            let a = find(Int32(indices[k])), b = find(Int32(indices[k + 1])), c = find(Int32(indices[k + 2]))
+            if a != b { parent[Int(b)] = a }
+            let a2 = find(a)
+            if a2 != find(c) { parent[Int(find(c))] = a2 }
+            k += 3
+        }
+        var triCount = [Int32: Int]()
+        k = 0
+        while k + 2 < indices.count {
+            triCount[find(Int32(indices[k])), default: 0] += 1
+            k += 3
+        }
+        var newIdx: [UInt32] = []
+        newIdx.reserveCapacity(indices.count)
+        k = 0
+        while k + 2 < indices.count {
+            if (triCount[find(Int32(indices[k]))] ?? 0) >= minTriangles {
+                newIdx.append(indices[k]); newIdx.append(indices[k + 1]); newIdx.append(indices[k + 2])
+            }
+            k += 3
+        }
+        indices = newIdx
+    }
+
     /// Tam giác rời (mét) để ghi STL.
     func triangleSoup() -> [SIMD3<Float>] {
         var out: [SIMD3<Float>] = []
@@ -29,7 +106,7 @@ struct ColoredMesh {
     func normalColors() -> [SIMD3<Float>] {
         normals.map { n in
             let c = n * 0.5 + SIMD3<Float>(repeating: 0.5)
-            return simd_mix(c, SIMD3<Float>(1.0, 0.55, 0.8), SIMD3<Float>(repeating: 0.25))
+            return simd_mix(c, SIMD3<Float>(0.55, 1.0, 0.45), SIMD3<Float>(repeating: 0.3))
         }
     }
 
@@ -52,7 +129,8 @@ struct ColoredMesh {
         let geo = SCNGeometry(sources: [vSrc, cSrc], elements: [el])
         let m = SCNMaterial()
         m.lightingModel = .constant
-        m.isDoubleSided = true
+        m.isDoubleSided = false
+        m.cullMode = .back
         m.diffuse.contents = UIColor.white
         geo.materials = [m]
         return geo
@@ -174,6 +252,7 @@ struct MeshSceneView: UIViewRepresentable {
         v.antialiasingMode = .multisampling4X
         v.scene = Self.makeScene(geometry)
         v.pointOfView = v.scene?.rootNode.childNode(withName: "cam", recursively: false)
+        Self.setupControl(v)
         return v
     }
 
@@ -181,7 +260,17 @@ struct MeshSceneView: UIViewRepresentable {
         if uiView.scene?.rootNode.childNodes.first(where: { $0.name == "mesh" })?.geometry !== geometry {
             uiView.scene = Self.makeScene(geometry)
             uiView.pointOfView = uiView.scene?.rootNode.childNode(withName: "cam", recursively: false)
+            Self.setupControl(uiView)
         }
+    }
+
+    /// Xoay kiểu bàn xoay: luôn giữ sàn ở dưới, không bị lật ngược.
+    static func setupControl(_ v: SCNView) {
+        let c = v.defaultCameraController
+        c.interactionMode = .orbitTurntable
+        c.target = SCNVector3(0, 0, 0)
+        c.worldUp = SCNVector3(0, 1, 0)
+        c.inertiaEnabled = true
     }
 
     static func makeScene(_ geometry: SCNGeometry) -> SCNScene {
@@ -200,7 +289,7 @@ struct MeshSceneView: UIViewRepresentable {
         cam.camera = SCNCamera()
         cam.camera?.zNear = 0.01
         cam.camera?.zFar = 100
-        cam.position = SCNVector3(0.6, 0.9, 1.3)
+        cam.position = SCNVector3(0.75, 1.1, 0.95)
         cam.look(at: SCNVector3(0, 0, 0))
         scene.rootNode.addChildNode(cam)
         return scene
@@ -220,7 +309,7 @@ struct ModelViewerScreen: View {
     @State private var files: [URL] = []
     @State private var failed = false
 
-    private let accent = Color(red: 0.75, green: 0.6, blue: 1.0)
+    private let accent = accentGreen
 
     var body: some View {
         ZStack {
@@ -284,7 +373,7 @@ struct ModelViewerScreen: View {
 
     private func dim(_ v: Float?, _ label: String) -> some View {
         VStack(spacing: 2) {
-            Text(v.map { "\(Int($0.rounded()))" } ?? "—")
+            Text(verbatim: v.map { "\(Int($0.rounded()))" } ?? "—")
                 .font(.system(size: 30, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(accent)
