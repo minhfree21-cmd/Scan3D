@@ -2,6 +2,7 @@ import SwiftUI
 import ARKit
 import SceneKit
 import RealityKit
+import AVFoundation
 
 // MARK: - Khung hình lưu lại để tô màu
 
@@ -53,6 +54,16 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
         guard !running else { return }
         running = true
         arView.session.run(config)
+        // Khóa phơi sáng & cân bằng trắng sau 1.5 s để màu các ảnh đồng đều (ít vết nối)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            guard let dev = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+            do {
+                try dev.lockForConfiguration()
+                if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
+                dev.unlockForConfiguration()
+            } catch {}
+        }
     }
 
     func togglePause() {
@@ -330,7 +341,7 @@ struct SpaceScanView: View {
     @State private var phase: Phase = .scanning
     @State private var progress: Double = 0
     @State private var stepText = "Đang chuẩn bị…"
-    @State private var previewGeo: SCNGeometry?
+    @State private var previewNode: SCNNode?
     @State private var errorText: String?
 
     var body: some View {
@@ -402,8 +413,8 @@ struct SpaceScanView: View {
         ZStack {
             AppBackground()
             VStack(spacing: 0) {
-                if let g = previewGeo {
-                    MeshSceneView(geometry: g).frame(maxHeight: .infinity)
+                if let n = previewNode {
+                    MeshSceneView(node: n).frame(maxHeight: .infinity)
                 } else {
                     Spacer()
                 }
@@ -436,7 +447,7 @@ struct SpaceScanView: View {
         }
         let kfs = scanner.keyframes
         scanner.stop()
-        previewGeo = mesh.scnGeometry(normalColors: true)
+        previewNode = SCNNode(geometry: mesh.scnGeometry(normalColors: true))
         stepText = "Đang tô màu…"
         progress = 0
         phase = .processing
@@ -447,12 +458,19 @@ struct SpaceScanView: View {
             mesh.removeSmallPieces()
             await MainActor.run { stepText = "Đang tô màu…" }
             MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
-                Task { @MainActor in progress = p * 0.85 }
+                Task { @MainActor in progress = p * 0.35 }
             }
-            await MainActor.run { stepText = "Đang lưu file…" }
             let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
+            await MainActor.run { stepText = "Đang dán ảnh lên bề mặt…" }
+            let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
+            try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
+            TextureBaker.bake(mesh: mesh, keyframes: kfs, to: texDir) { p in
+                Task { @MainActor in progress = 0.35 + p * 0.5 }
+            }
+            await MainActor.run { stepText = "Đang lưu file…"; progress = 0.88 }
+            TextureBaker.zip(texDir, to: folder.appendingPathComponent("Textured.zip"))
             try? PLYIO.write(mesh, to: folder.appendingPathComponent("Model.ply"))
-            await MainActor.run { progress = 0.92 }
+            await MainActor.run { progress = 0.94 }
             try? mesh.writeOBJ(to: folder.appendingPathComponent("Model.obj"))
             try? MeshIO.writeSTL(mesh.triangleSoup(), to: folder.appendingPathComponent("Model.stl"))
             await MainActor.run {
