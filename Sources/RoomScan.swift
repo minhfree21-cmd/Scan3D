@@ -56,49 +56,41 @@ struct RoomScanView: View {
     @State private var stopped = false
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack(alignment: .top) {
             if RoomCaptureSession.isSupported {
                 RoomCaptureRepresentable(captureView: scanner.captureView)
                     .ignoresSafeArea()
             } else {
                 Text("Máy không hỗ trợ quét phòng (cần LiDAR).")
             }
-
-            VStack(spacing: 12) {
+            // Thông tin đặt ở trên để không che mô hình 3D thu nhỏ phía dưới
+            VStack(spacing: 10) {
                 if !stopped {
-                    Text("Đi chậm, quét hết các bức tường, cửa và đồ vật")
-                        .font(.footnote)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .glass(Capsule())
+                    IslandPill(text: "Đi chậm, quét hết tường, cửa và đồ vật",
+                               tint: accentYellow, systemName: "figure.walk")
+                } else if scanner.result == nil {
+                    IslandPill(text: "Đang dựng mô hình…", tint: accentGreen, systemName: "hourglass")
+                } else {
+                    GlassCapsuleButton(title: "Xem kích thước & xuất file", systemName: "ruler",
+                                       tint: accentGreen) { scanner.showResult = true }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .navigationTitle("Sơ đồ tầng")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if !stopped {
                     Button {
                         stopped = true
                         scanner.stop()
                     } label: {
-                        Text("Xong").font(.headline).frame(maxWidth: .infinity).padding()
+                        Text("Xong").font(.headline).foregroundStyle(accentGreen)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white)
-                    .glass(Capsule())
-                } else if scanner.result == nil {
-                    ProgressView("Đang dựng mô hình…")
-                        .padding()
-                        .glass(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                } else {
-                    Button {
-                        scanner.showResult = true
-                    } label: {
-                        Text("Xem kích thước & xuất file").font(.headline)
-                            .frame(maxWidth: .infinity).padding()
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white)
-                    .glass(Capsule())
                 }
             }
-            .padding(24)
         }
-        .navigationTitle("Quét phòng")
-        .navigationBarTitleDisplayMode(.inline)
         .onAppear { if RoomCaptureSession.isSupported && !stopped { scanner.start() } }
         .navigationDestination(isPresented: $scanner.showResult) {
             if let room = scanner.result { RoomResultView(room: room) }
