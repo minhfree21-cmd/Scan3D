@@ -3,6 +3,7 @@ import SceneKit
 import SceneKit.ModelIO
 import ModelIO
 import simd
+import QuickLook
 
 // MARK: - Lưới có màu
 
@@ -309,6 +310,7 @@ struct ModelViewerScreen: View {
     @State private var newName = ""
     @State private var files: [URL] = []
     @State private var failed = false
+    @State private var planPreview: URL?
 
     private let accent = accentGreen
 
@@ -342,6 +344,7 @@ struct ModelViewerScreen: View {
             Button("Lưu") { FileStore.setName(newName, folder: folder); title = FileStore.name(folder) }
             Button("Hủy", role: .cancel) {}
         }
+        .quickLookPreview($planPreview)
         .task { await load() }
     }
 
@@ -355,6 +358,16 @@ struct ModelViewerScreen: View {
             if triCount > 0 {
                 Text("\(triCount.formatted()) tam giác · đơn vị mm")
                     .font(.caption).foregroundStyle(.white.opacity(0.6))
+            }
+            if let plan = files.first(where: { $0.lastPathComponent == "SoDoTang.pdf" }) {
+                Button { planPreview = plan } label: {
+                    Label("Xem sơ đồ tầng", systemImage: "square.split.bottomrightquarter")
+                        .font(.headline).foregroundStyle(accentYellow)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Capsule().fill(Color.black.opacity(0.55)))
+                }
+                .buttonStyle(.plain)
             }
             if !files.isEmpty {
                 ShareLink(items: files) {
