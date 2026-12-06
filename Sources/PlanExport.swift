@@ -161,3 +161,113 @@ enum DXFExporter {
         try out.write(to: url, atomically: true, encoding: .utf8)
     }
 }
+
+// MARK: - Sơ đồ tầng từ lưới quét không gian (cắt ngang ở độ cao 0,4–1,8 m)
+
+enum MeshPlanExporter {
+    static func makePDF(_ mesh: ColoredMesh, title: String, url: URL) throws {
+        let nf = mesh.indices.count / 3
+        guard nf > 0 else { return }
+        var floorYs: [Float] = []
+        var minY: Float = .greatestFiniteMagnitude
+        var maxY: Float = -.greatestFiniteMagnitude
+        var angHist = [Float](repeating: 0, count: 90)
+        var wallPts: [SIMD3<Float>] = []
+        wallPts.reserveCapacity(nf)
+        for f in 0..<nf {
+            let p0 = mesh.positions[Int(mesh.indices[f * 3])]
+            let p1 = mesh.positions[Int(mesh.indices[f * 3 + 1])]
+            let p2 = mesh.positions[Int(mesh.indices[f * 3 + 2])]
+            minY = min(minY, p0.y); maxY = max(maxY, p0.y)
+            var n = simd_cross(p1 - p0, p2 - p0)
+            let len = simd_length(n)
+            if len <= 0 { continue }
+            n /= len
+            let area = len / 2
+            if abs(n.y) > 0.9 {
+                floorYs.append(min(p0.y, min(p1.y, p2.y)))
+            } else if abs(n.y) < 0.3 {
+                var a = atan2(n.z, n.x) * 180 / Float.pi
+                a = (a + 360).truncatingRemainder(dividingBy: 90)
+                angHist[min(89, max(0, Int(a)))] += area
+                wallPts.append(p0); wallPts.append(p1); wallPts.append(p2)
+            }
+        }
+        floorYs.sort()
+        let floorY = floorYs.isEmpty ? minY : floorYs[Int(Float(floorYs.count - 1) * 0.05)]
+        var bestBin = 0
+        for i in 0..<90 where angHist[i] > angHist[bestBin] { bestBin = i }
+        let ang = -Float(bestBin) * Float.pi / 180
+        let c = cos(ang), s = sin(ang)
+        let cell: Float = 0.025
+        var cells: [SIMD2<Int32>: Int] = [:]
+        for p in wallPts where p.y > floorY + 0.4 && p.y < floorY + 1.8 {
+            let x = c * p.x - s * p.z
+            let z = s * p.x + c * p.z
+            let key = SIMD2<Int32>(Int32((x / cell).rounded(.down)), Int32((z / cell).rounded(.down)))
+            cells[key, default: 0] += 1
+        }
+        let occ = cells.filter { $0.value >= 2 }.map { $0.key }
+        guard let first = occ.first else { return }
+        var mn = first, mx = first
+        for k in occ { mn = simd_min(mn, k); mx = simd_max(mx, k) }
+        let widthM = Float(mx.x - mn.x + 1) * cell
+        let depthM = Float(mx.y - mn.y + 1) * cell
+        let heightM = maxY - floorY
+
+        let page = CGRect(x: 0, y: 0, width: 842, height: 595)
+        let renderer = UIGraphicsPDFRenderer(bounds: page)
+        try renderer.writePDF(to: url) { ctx in
+            ctx.beginPage()
+            let cg = ctx.cgContext
+            cg.setStrokeColor(UIColor.black.cgColor)
+            cg.setLineWidth(1)
+            cg.stroke(page.insetBy(dx: 20, dy: 20))
+            FloorPlanExporter.drawText(title, at: CGPoint(x: 36, y: 32), size: 15, bold: true)
+
+            let planRect = CGRect(x: 90, y: 110, width: 480, height: 420)
+            let scale = min(Float(planRect.width) / widthM, Float(planRect.height) / depthM)
+            let ox = planRect.midX - CGFloat(widthM * scale) / 2
+            let oy = planRect.midY - CGFloat(depthM * scale) / 2
+            let cs = CGFloat(cell * scale)
+            cg.setFillColor(UIColor.black.cgColor)
+            for k in occ {
+                let x = ox + CGFloat(Float(k.x - mn.x) * cell * scale)
+                let y = oy + CGFloat(Float(k.y - mn.y) * cell * scale)
+                cg.fill(CGRect(x: x, y: y, width: max(cs, 0.8), height: max(cs, 0.8)))
+            }
+            // Kích thước bao
+            let w = CGFloat(widthM * scale), h = CGFloat(depthM * scale)
+            cg.setLineWidth(0.8)
+            let ty = oy - 22
+            cg.beginPath(); cg.move(to: CGPoint(x: ox, y: ty)); cg.addLine(to: CGPoint(x: ox + w, y: ty))
+            cg.move(to: CGPoint(x: ox, y: ty - 5)); cg.addLine(to: CGPoint(x: ox, y: ty + 5))
+            cg.move(to: CGPoint(x: ox + w, y: ty - 5)); cg.addLine(to: CGPoint(x: ox + w, y: ty + 5))
+            let lx = ox - 22
+            cg.move(to: CGPoint(x: lx, y: oy)); cg.addLine(to: CGPoint(x: lx, y: oy + h))
+            cg.move(to: CGPoint(x: lx - 5, y: oy)); cg.addLine(to: CGPoint(x: lx + 5, y: oy))
+            cg.move(to: CGPoint(x: lx - 5, y: oy + h)); cg.addLine(to: CGPoint(x: lx + 5, y: oy + h))
+            cg.strokePath()
+            FloorPlanExporter.drawCentered(mmText(widthM), at: CGPoint(x: ox + w / 2, y: ty), size: 9, color: .black, box: true)
+            FloorPlanExporter.drawCentered(mmText(depthM), at: CGPoint(x: lx, y: oy + h / 2), size: 9, color: .black, box: true)
+
+            var y: CGFloat = 92
+            let x: CGFloat = 610
+            cg.stroke(CGRect(x: x - 10, y: 80, width: 222, height: 470))
+            func row(_ t: String, bold: Bool = false, size: CGFloat = 9) {
+                FloorPlanExporter.drawText(t, at: CGPoint(x: x, y: y), size: size, bold: bold)
+                y += size + 6
+            }
+            row("THÔNG SỐ", bold: true, size: 11)
+            row("Dài (bao): \(mmText(widthM)) mm")
+            row("Rộng (bao): \(mmText(depthM)) mm")
+            row("Cao (sàn → trần): \(mmText(heightM)) mm")
+            y += 8
+            row("Mặt cắt ngang tường ở độ cao", size: 8)
+            row("0,4 – 1,8 m so với sàn.", size: 8)
+            row("Đơn vị: mm. Sai số LiDAR ~1–2 cm.", size: 8)
+            row("Kích thước từng tường chi tiết:", size: 8)
+            row("dùng chế độ Sơ đồ tầng.", size: 8)
+        }
+    }
+}
