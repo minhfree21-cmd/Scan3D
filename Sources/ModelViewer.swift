@@ -1,5 +1,7 @@
 import SwiftUI
 import SceneKit
+import SceneKit.ModelIO
+import ModelIO
 import simd
 
 // MARK: - Lưới có màu
@@ -243,22 +245,22 @@ enum PLYIO {
 // MARK: - Khung xem 3D
 
 struct MeshSceneView: UIViewRepresentable {
-    let geometry: SCNGeometry
+    let node: SCNNode
 
     func makeUIView(context: Context) -> SCNView {
         let v = SCNView()
         v.backgroundColor = .clear
         v.allowsCameraControl = true
         v.antialiasingMode = .multisampling4X
-        v.scene = Self.makeScene(geometry)
+        v.scene = Self.makeScene(node)
         v.pointOfView = v.scene?.rootNode.childNode(withName: "cam", recursively: false)
         Self.setupControl(v)
         return v
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        if uiView.scene?.rootNode.childNodes.first(where: { $0.name == "mesh" })?.geometry !== geometry {
-            uiView.scene = Self.makeScene(geometry)
+        if uiView.scene?.rootNode.childNodes.first(where: { $0.name == "mesh" }) !== node {
+            uiView.scene = Self.makeScene(node)
             uiView.pointOfView = uiView.scene?.rootNode.childNode(withName: "cam", recursively: false)
             Self.setupControl(uiView)
         }
@@ -273,9 +275,8 @@ struct MeshSceneView: UIViewRepresentable {
         c.inertiaEnabled = true
     }
 
-    static func makeScene(_ geometry: SCNGeometry) -> SCNScene {
+    static func makeScene(_ node: SCNNode) -> SCNScene {
         let scene = SCNScene()
-        let node = SCNNode(geometry: geometry)
         node.name = "mesh"
         let (mn, mx) = node.boundingBox
         let maxDim = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z, 0.0001)
@@ -300,7 +301,7 @@ struct MeshSceneView: UIViewRepresentable {
 
 struct ModelViewerScreen: View {
     let folder: URL
-    @State private var geometry: SCNGeometry?
+    @State private var node: SCNNode?
     @State private var size: SIMD3<Float>?
     @State private var triCount = 0
     @State private var title = ""
@@ -315,8 +316,8 @@ struct ModelViewerScreen: View {
         ZStack {
             AppBackground()
             VStack(spacing: 0) {
-                if let g = geometry {
-                    MeshSceneView(geometry: g)
+                if let n = node {
+                    MeshSceneView(node: n)
                 } else if failed {
                     Spacer()
                     Text("Không đọc được bản quét").foregroundStyle(.secondary)
@@ -357,7 +358,7 @@ struct ModelViewerScreen: View {
             }
             if !files.isEmpty {
                 ShareLink(items: files) {
-                    Label("Gửi file PLY · OBJ · STL", systemImage: "square.and.arrow.up")
+                    Label("Gửi file (có texture .zip)", systemImage: "square.and.arrow.up")
                         .font(.headline).foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 15)
@@ -389,14 +390,31 @@ struct ModelViewerScreen: View {
     private func load() async {
         title = FileStore.name(folder)
         files = FileStore.files(in: folder)
-        guard geometry == nil else { return }
+        guard node == nil else { return }
         let url = folder.appendingPathComponent("Model.ply")
-        let result = await Task.detached(priority: .userInitiated) { () -> (SCNGeometry, SIMD3<Float>, Int)? in
+        let texURL = folder.appendingPathComponent("Textured/Textured.obj")
+        let result = await Task.detached(priority: .userInitiated) { () -> (SCNNode, SIMD3<Float>, Int)? in
             guard let mesh = PLYIO.read(url), !mesh.indices.isEmpty else { return nil }
-            return (mesh.scnGeometry(normalColors: false), mesh.boundingSizeMM, mesh.indices.count / 3)
+            var shown = SCNNode(geometry: mesh.scnGeometry(normalColors: false))
+            // Ưu tiên bản đã dán ảnh (nét như ảnh chụp)
+            if FileManager.default.fileExists(atPath: texURL.path) {
+                let asset = MDLAsset(url: texURL)
+                asset.loadTextures()
+                let flat = SCNScene(mdlAsset: asset).rootNode.flattenedClone()
+                if let g = flat.geometry, !g.elements.isEmpty {
+                    for m in g.materials {
+                        m.lightingModel = .constant
+                        m.isDoubleSided = false
+                        m.cullMode = .back
+                        m.diffuse.mipFilter = .linear
+                    }
+                    shown = flat
+                }
+            }
+            return (shown, mesh.boundingSizeMM, mesh.indices.count / 3)
         }.value
         if let r = result {
-            geometry = r.0
+            node = r.0
             size = r.1
             triCount = r.2
         } else {
