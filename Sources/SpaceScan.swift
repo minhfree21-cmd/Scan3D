@@ -33,7 +33,7 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
     private var lastArea = Date.distantPast
     private var running = false
     private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
-    static let maxKeyframes = 200
+    static let maxKeyframes = 160
 
     override init() {
         super.init()
@@ -110,7 +110,7 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
         guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        let step = 4
+        let step = 3
         let W = CVPixelBufferGetWidthOfPlane(pb, 0) / step
         let H = CVPixelBufferGetHeightOfPlane(pb, 0) / step
         guard W > 0, H > 0,
@@ -241,9 +241,10 @@ enum MeshColorizer {
         for i in 0..<n {
             let p = mesh.positions[i]
             let nor = mesh.normals[i]
-            var best = -1
-            var bestScore = Float.greatestFiniteMagnitude
-            var bu: Float = 0, bv: Float = 0
+            var bestK = [-1, -1, -1]
+            var bestS = [Float.greatestFiniteMagnitude, .greatestFiniteMagnitude, .greatestFiniteMagnitude]
+            var bestU: [Float] = [0, 0, 0]
+            var bestV: [Float] = [0, 0, 0]
             for (k, kf) in keyframes.enumerated() {
                 let pc = kf.view * SIMD4<Float>(p.x, p.y, p.z, 1)
                 let z = -pc.z
@@ -262,15 +263,31 @@ enum MeshColorizer {
                 }
                 let ex = u / Float(kf.w) - 0.5, ey = v / Float(kf.h) - 0.5
                 let score = z * (1 + 2.5 * (ex * ex + ey * ey)) / facing
-                if score < bestScore {
-                    bestScore = score
-                    best = k
-                    bu = u
-                    bv = v
+                // chèn vào top 3
+                var slot = -1
+                for s in 0..<3 where score < bestS[s] { slot = s; break }
+                if slot >= 0 {
+                    var s = 2
+                    while s > slot {
+                        bestS[s] = bestS[s - 1]; bestK[s] = bestK[s - 1]
+                        bestU[s] = bestU[s - 1]; bestV[s] = bestV[s - 1]
+                        s -= 1
+                    }
+                    bestS[slot] = score; bestK[slot] = k; bestU[slot] = u; bestV[slot] = v
                 }
             }
-            if best >= 0 {
-                colors[i] = sample(keyframes[best], bu, bv)
+            if bestK[0] >= 0 {
+                var acc = SIMD3<Float>(0, 0, 0)
+                var wsum: Float = 0
+                for s in 0..<3 where bestK[s] >= 0 {
+                    // chỉ trộn các ảnh gần bằng ảnh tốt nhất để giữ độ nét
+                    if bestS[s] > bestS[0] * 1.6 { continue }
+                    let w: Float = 1 / (bestS[s] * bestS[s])
+                    acc += sample(keyframes[bestK[s]], bestU[s], bestV[s]) * w
+                    wsum += w
+                }
+                let c = acc / max(wsum, 1e-6)
+                colors[i] = SIMD3(UInt8(max(0, min(255, c.x))), UInt8(max(0, min(255, c.y))), UInt8(max(0, min(255, c.z))))
             }
             if i % chunk == 0 { progress(Double(i) / Double(n)) }
         }
@@ -278,7 +295,7 @@ enum MeshColorizer {
         progress(1)
     }
 
-    private static func sample(_ kf: Keyframe, _ u: Float, _ v: Float) -> SIMD3<UInt8> {
+    private static func sample(_ kf: Keyframe, _ u: Float, _ v: Float) -> SIMD3<Float> {
         let x0 = Int(u), y0 = Int(v)
         let fx = u - Float(x0), fy = v - Float(y0)
         func px(_ x: Int, _ y: Int) -> SIMD3<Float> {
@@ -293,7 +310,7 @@ enum MeshColorizer {
         c += px(x0 + 1, y0) * w10
         c += px(x0, y0 + 1) * w01
         c += px(x0 + 1, y0 + 1) * w11
-        return SIMD3(UInt8(max(0, min(255, c.x))), UInt8(max(0, min(255, c.y))), UInt8(max(0, min(255, c.z))))
+        return c
     }
 }
 
@@ -343,7 +360,7 @@ struct SpaceScanView: View {
             VStack {
                 HStack(alignment: .top) {
                     IslandPill(text: String(format: "≈ %.0f m²", scanner.areaM2),
-                               tint: Color(red: 0.4, green: 0.95, blue: 0.6),
+                               tint: accentYellow,
                                systemName: "square.dashed")
                     Spacer()
                     GlassCircleButton(systemName: "xmark", size: 48) { dismiss() }
@@ -372,7 +389,7 @@ struct SpaceScanView: View {
                     }
                     .buttonStyle(.plain)
                     GlassCapsuleButton(title: "Hoàn tất", systemName: "checkmark",
-                                       tint: Color(red: 0.75, green: 0.6, blue: 1.0)) { finish() }
+                                       tint: accentGreen) { finish() }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
                 .padding(.horizontal, 16)
@@ -397,10 +414,10 @@ struct SpaceScanView: View {
                         Text("\(Int(progress * 100))%")
                             .font(.system(size: 34, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(Color(red: 0.75, green: 0.6, blue: 1.0))
+                            .foregroundStyle(accentGreen)
                     }
                     ProgressView(value: progress)
-                        .tint(Color(red: 0.75, green: 0.6, blue: 1.0))
+                        .tint(accentGreen)
                     Text("Giữ Scan3D mở khi đang xử lý")
                         .font(.footnote).foregroundStyle(.white.opacity(0.6))
                 }
@@ -425,6 +442,10 @@ struct SpaceScanView: View {
         phase = .processing
         Task.detached(priority: .userInitiated) {
             var mesh = mesh
+            await MainActor.run { stepText = "Đang làm sạch lưới…" }
+            mesh.weld()
+            mesh.removeSmallPieces()
+            await MainActor.run { stepText = "Đang tô màu…" }
             MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
                 Task { @MainActor in progress = p * 0.85 }
             }
