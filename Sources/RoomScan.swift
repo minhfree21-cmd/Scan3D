@@ -1,5 +1,6 @@
 import SwiftUI
 import RoomPlan
+import ARKit
 import QuickLook
 
 // MARK: - Bộ quét phòng
@@ -26,8 +27,25 @@ final class RoomScanner: NSObject, ObservableObject, RoomCaptureViewDelegate {
         captureView.captureSession.run(configuration: RoomCaptureSession.Configuration())
     }
 
+    @Published var paused = false
+
+    func togglePause() {
+        let ar = captureView.captureSession.arSession
+        if paused {
+            if let cfg = ar.configuration { ar.run(cfg) }
+            paused = false
+        } else {
+            ar.pause()
+            paused = true
+        }
+    }
+
     func stop() {
         guard running else { return }
+        if paused {
+            if let cfg = captureView.captureSession.arSession.configuration { captureView.captureSession.arSession.run(cfg) }
+            paused = false
+        }
         running = false
         processing = true
         captureView.captureSession.stop()
@@ -41,6 +59,7 @@ final class RoomScanner: NSObject, ObservableObject, RoomCaptureViewDelegate {
         DispatchQueue.main.async {
             self.processing = false
             self.result = processedResult
+            self.showResult = true
         }
     }
 }
@@ -53,42 +72,28 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
 
 struct RoomScanView: View {
     @StateObject private var scanner = RoomScanner()
+    @Environment(\.dismiss) private var dismiss
     @State private var stopped = false
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ScanChrome(modeTitle: "Sơ đồ tầng", paused: scanner.paused,
+                   doneEnabled: !stopped || scanner.result != nil,
+                   busy: stopped && scanner.result == nil,
+                   onClose: { dismiss() },
+                   onPause: { scanner.togglePause() },
+                   onDone: {
+                       if stopped { scanner.showResult = true } else { stopped = true; scanner.stop() }
+                   }) {
             if RoomCaptureSession.isSupported {
                 RoomCaptureRepresentable(captureView: scanner.captureView)
-                    .ignoresSafeArea()
             } else {
-                Text("Máy không hỗ trợ quét phòng (cần LiDAR).")
+                Text("Máy không hỗ trợ quét phòng (cần LiDAR).").foregroundStyle(.white)
             }
-            // Thông tin đặt ở trên để không che mô hình 3D thu nhỏ phía dưới
-            VStack(spacing: 10) {
-                if !stopped {
-                    IslandPill(text: "Đi chậm, quét hết tường, cửa và đồ vật",
-                               tint: accentYellow, systemName: "figure.walk")
-                } else if scanner.result == nil {
-                    IslandPill(text: "Đang dựng mô hình…", tint: accentGreen, systemName: "hourglass")
-                } else {
-                    GlassCapsuleButton(title: "Xem kích thước & xuất file", systemName: "ruler",
-                                       tint: accentGreen) { scanner.showResult = true }
-                }
-            }
-            .padding(.top, 8)
-        }
-        .navigationTitle("Sơ đồ tầng")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if !stopped {
-                    Button {
-                        stopped = true
-                        scanner.stop()
-                    } label: {
-                        Text("Xong").font(.headline).foregroundStyle(accentGreen)
-                    }
-                }
+        } overlay: {
+            if !stopped {
+                IslandPill(text: "Quét hết tường, cửa và đồ vật", tint: accentYellow, systemName: "figure.walk")
+            } else if scanner.result == nil {
+                IslandPill(text: "Đang dựng mô hình…", tint: accentGreen, systemName: "hourglass")
             }
         }
         .onAppear { if RoomCaptureSession.isSupported && !stopped { scanner.start() } }
