@@ -333,8 +333,92 @@ struct ARViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: ARView, context: Context) {}
 }
 
+/// Khung màn hình quét kiểu Polycam: thanh đen trên/dưới, camera ở giữa.
+struct ScanChrome<Camera: View, Overlay: View>: View {
+    let modeTitle: String
+    let paused: Bool
+    var doneEnabled: Bool = true
+    var busy: Bool = false
+    let onClose: () -> Void
+    let onPause: () -> Void
+    let onDone: () -> Void
+    @ViewBuilder let camera: () -> Camera
+    @ViewBuilder let overlay: () -> Overlay
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                GlassCircleButton(systemName: "xmark", size: 50, action: onClose)
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 74)
+
+            ZStack(alignment: .top) {
+                camera()
+                overlay()
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(.horizontal, 6)
+
+            HStack(spacing: 0) {
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text(modeTitle).font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.up").font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 13)
+                    .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1.5))
+                    Text("Chế độ").font(.caption2).foregroundStyle(.white.opacity(0.35))
+                }
+                .frame(maxWidth: .infinity)
+
+                Button(action: onPause) {
+                    ZStack {
+                        Circle().stroke(Color.white, lineWidth: 5).frame(width: 82, height: 82)
+                        Image(systemName: paused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: 92, height: 92)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+
+                Button(action: onDone) {
+                    HStack(spacing: 8) {
+                        if busy { ProgressView().tint(.black) } else { Image(systemName: "checkmark") }
+                        Text("Hoàn tất")
+                    }
+                    .font(.headline)
+                    .foregroundStyle(doneEnabled ? Color.black : Color.white.opacity(0.6))
+                    .padding(.horizontal, 20).padding(.vertical, 15)
+                    .background(
+                        Capsule().fill(doneEnabled
+                            ? AnyShapeStyle(LinearGradient(colors: [accentGreen, accentYellow], startPoint: .leading, endPoint: .trailing))
+                            : AnyShapeStyle(Color.clear))
+                    )
+                    .overlay(Capsule().stroke(Color.white.opacity(doneEnabled ? 0 : 0.4), lineWidth: 1.5))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!doneEnabled || busy)
+                .frame(maxWidth: .infinity)
+            }
+            .frame(height: 150)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
 struct SpaceScanView: View {
-    enum Phase { case scanning, processing, done(URL) }
+    enum Phase { case scanning, review, processing, done(URL) }
+    enum Quality: String, CaseIterable { case fast = "Nhanh", detail = "Chi tiết" }
 
     @StateObject private var scanner = SpaceScanner()
     @Environment(\.dismiss) private var dismiss
@@ -342,71 +426,100 @@ struct SpaceScanView: View {
     @State private var progress: Double = 0
     @State private var stepText = "Đang chuẩn bị…"
     @State private var previewNode: SCNNode?
+    @State private var reviewMesh = ColoredMesh()
+    @State private var quality: Quality = .detail
     @State private var errorText: String?
 
     var body: some View {
         Group {
             switch phase {
             case .scanning: scanningScreen
+            case .review: reviewScreen
             case .processing: processingScreen
             case .done(let folder): ModelViewerScreen(folder: folder)
             }
         }
-        .toolbar(isScanning ? .hidden : .visible, for: .navigationBar)
         .onAppear { scanner.start() }
         .onDisappear { scanner.stop() }
     }
 
-    private var isScanning: Bool {
-        if case .scanning = phase { return true }
-        if case .processing = phase { return true }
-        return false
-    }
-
     private var scanningScreen: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            ARViewContainer(view: scanner.arView).ignoresSafeArea()
-
-            VStack {
-                HStack(alignment: .top) {
-                    IslandPill(text: String(format: "≈ %.0f m²", scanner.areaM2),
-                               tint: accentYellow,
-                               systemName: "square.dashed")
-                    Spacer()
-                    GlassCircleButton(systemName: "xmark", size: 48) { dismiss() }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-
+        ScanChrome(modeTitle: "Không gian", paused: scanner.paused,
+                   onClose: { dismiss() },
+                   onPause: { scanner.togglePause() },
+                   onDone: { review() }) {
+            ARViewContainer(view: scanner.arView)
+        } overlay: {
+            VStack(alignment: .leading, spacing: 8) {
+                IslandPill(text: String(format: "≈ %.0f m²", scanner.areaM2),
+                           tint: accentYellow, systemName: "square.dashed")
+                IslandPill(text: "\(scanner.keyframeCount) ảnh", tint: accentGreen, systemName: "camera.fill")
                 if let e = errorText {
                     IslandPill(text: e, tint: .orange, systemName: "exclamationmark.triangle.fill")
-                        .padding(.top, 8)
                 }
-                Spacer()
-
-                HStack {
-                    IslandPill(text: "\(scanner.keyframeCount) ảnh", tint: .white.opacity(0.85), systemName: "camera.fill")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button { scanner.togglePause() } label: {
-                        ZStack {
-                            Circle().stroke(Color.white, lineWidth: 5).frame(width: 84, height: 84)
-                            Image(systemName: scanner.paused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 30, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
-                        .frame(width: 92, height: 92)
-                        .glass(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    GlassCapsuleButton(title: "Hoàn tất", systemName: "checkmark",
-                                       tint: accentGreen) { finish() }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 24)
             }
         }
+    }
+
+    /// Bước xem lại trước khi xử lý (giống Polycam).
+    private var reviewScreen: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.08, blue: 0.08).ignoresSafeArea()
+            VStack(spacing: 0) {
+                if let n = previewNode {
+                    MeshSceneView(node: n).frame(maxHeight: .infinity)
+                } else {
+                    Spacer()
+                }
+                VStack(spacing: 16) {
+                    HStack(spacing: 12) {
+                        GlassCircleButton(systemName: "xmark", size: 50) { dismiss() }
+                        Spacer()
+                        GlassCapsuleButton(title: "Quét tiếp", systemName: "plus") {
+                            previewNode = nil
+                            scanner.togglePause()
+                            phase = .scanning
+                        }
+                        Button { process() } label: {
+                            HStack(spacing: 8) { Image(systemName: "checkmark"); Text("Xử lý") }
+                                .font(.headline).foregroundStyle(.black)
+                                .padding(.horizontal, 24).padding(.vertical, 15)
+                                .background(Capsule().fill(LinearGradient(colors: [accentGreen, accentYellow],
+                                                                          startPoint: .leading, endPoint: .trailing)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(Quality.allCases, id: \.self) { q in
+                            Button { quality = q } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: q == .fast ? "bolt.fill" : "photo.fill")
+                                        .font(.title3)
+                                    Text(q.rawValue).font(.subheadline.weight(.semibold))
+                                    Text(q == .fast ? "Màu điểm · vài giây" : "Dán ảnh · nét như Polycam")
+                                        .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                                }
+                                .foregroundStyle(quality == q ? accentGreen : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(quality == q ? Color.black : Color.white.opacity(0.06)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.white.opacity(0.08)))
+                    Text("\(reviewMesh.indices.count / 3) tam giác · \(scanner.keyframeCount) ảnh · có kèm sơ đồ tầng")
+                        .font(.caption).foregroundStyle(.white.opacity(0.55))
+                }
+                .padding(18)
+                .glass(RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     private var processingScreen: some View {
@@ -437,40 +550,53 @@ struct SpaceScanView: View {
                 .padding(16)
             }
         }
+        .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func finish() {
+    private func review() {
         let mesh = scanner.buildMesh()
         guard !mesh.indices.isEmpty else {
             errorText = "Chưa có lưới, quét thêm"
             return
         }
-        let kfs = scanner.keyframes
-        scanner.stop()
+        errorText = nil
+        if !scanner.paused { scanner.togglePause() }
+        reviewMesh = mesh
         previewNode = SCNNode(geometry: mesh.scnGeometry(normalColors: true))
-        stepText = "Đang tô màu…"
+        phase = .review
+    }
+
+    private func process() {
+        let mesh = reviewMesh
+        let kfs = scanner.keyframes
+        let detail = quality == .detail
+        scanner.stop()
+        stepText = "Đang làm sạch lưới…"
         progress = 0
         phase = .processing
         Task.detached(priority: .userInitiated) {
             var mesh = mesh
-            await MainActor.run { stepText = "Đang làm sạch lưới…" }
             mesh.weld()
             mesh.removeSmallPieces()
             await MainActor.run { stepText = "Đang tô màu…" }
             MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
-                Task { @MainActor in progress = p * 0.35 }
+                Task { @MainActor in progress = p * (detail ? 0.35 : 0.8) }
             }
             let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
-            await MainActor.run { stepText = "Đang dán ảnh lên bề mặt…" }
-            let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
-            try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
-            TextureBaker.bake(mesh: mesh, keyframes: kfs, to: texDir) { p in
-                Task { @MainActor in progress = 0.35 + p * 0.5 }
+            if detail {
+                await MainActor.run { stepText = "Đang dán ảnh lên bề mặt…" }
+                let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
+                try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
+                TextureBaker.bake(mesh: mesh, keyframes: kfs, to: texDir) { p in
+                    Task { @MainActor in progress = 0.35 + p * 0.5 }
+                }
+                TextureBaker.zip(texDir, to: folder.appendingPathComponent("Textured.zip"))
             }
-            await MainActor.run { stepText = "Đang lưu file…"; progress = 0.88 }
-            TextureBaker.zip(texDir, to: folder.appendingPathComponent("Textured.zip"))
+            await MainActor.run { stepText = "Đang vẽ sơ đồ tầng…"; progress = 0.88 }
+            try? MeshPlanExporter.makePDF(mesh, title: "SƠ ĐỒ TẦNG – \(folder.lastPathComponent)",
+                                          url: folder.appendingPathComponent("SoDoTang.pdf"))
+            await MainActor.run { stepText = "Đang lưu file…"; progress = 0.92 }
             try? PLYIO.write(mesh, to: folder.appendingPathComponent("Model.ply"))
-            await MainActor.run { progress = 0.94 }
             try? mesh.writeOBJ(to: folder.appendingPathComponent("Model.obj"))
             try? MeshIO.writeSTL(mesh.triangleSoup(), to: folder.appendingPathComponent("Model.stl"))
             await MainActor.run {
