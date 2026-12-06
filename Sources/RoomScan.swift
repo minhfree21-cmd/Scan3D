@@ -69,19 +69,20 @@ struct RoomScanView: View {
                     Text("Đi chậm, quét hết các bức tường, cửa và đồ vật")
                         .font(.footnote)
                         .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .glass(Capsule())
                     Button {
                         stopped = true
                         scanner.stop()
                     } label: {
                         Text("Xong").font(.headline).frame(maxWidth: .infinity).padding()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .glass(Capsule())
                 } else if scanner.result == nil {
                     ProgressView("Đang dựng mô hình…")
                         .padding()
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .glass(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 } else {
                     Button {
                         scanner.showResult = true
@@ -89,8 +90,9 @@ struct RoomScanView: View {
                         Text("Xem kích thước & xuất file").font(.headline)
                             .frame(maxWidth: .infinity).padding()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .glass(Capsule())
                 }
             }
             .padding(24)
@@ -164,7 +166,7 @@ struct RoomResultView: View {
                             Label("Gửi PDF + DXF + USDZ (AirDrop, Zalo…)", systemImage: "square.and.arrow.up")
                         }
                     }
-                    Text("Đã lưu trong app Tệp → Quét 3D. Sai số LiDAR khoảng 1–2 cm.")
+                    Text("Đã lưu trong app Tệp → Scan3D. Sai số LiDAR khoảng 1–2 cm.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } else {
@@ -174,6 +176,8 @@ struct RoomResultView: View {
                 Text(e).foregroundStyle(.red)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(AppBackground())
         .navigationTitle("Kết quả")
         .quickLookPreview($preview)
         .task { await build() }
@@ -183,7 +187,7 @@ struct RoomResultView: View {
         guard summary == nil else { return }
         let s = RoomSummary(room: room)
         summary = s
-        let folder = FileStore.newFolder(prefix: "Phong")
+        let folder = FileStore.newFolder(prefix: ScanMode.floorPlan.folderPrefix)
         var out: [URL] = []
         do {
             let pdf = folder.appendingPathComponent("MatBang.pdf")
