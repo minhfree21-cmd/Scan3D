@@ -222,14 +222,14 @@ struct HomeView: View {
             }
             .navigationTitle("Scan3D")
             .navigationDestination(for: ScanMode.self) { m in
-                switch m {
-                case .floorPlan: RoomScanView()
-                case .space3D: SpaceScanView()
-                }
+                ScanFlowView(mode: m)
             }
             .navigationDestination(for: URL.self) { u in
                 if ScanMode.from(folder: u) == .space3D {
                     ModelViewerScreen(folder: u)
+                } else if FileManager.default.fileExists(atPath: u.appendingPathComponent("room.json").path)
+                            || FileStore.files(in: u).contains(where: { $0.pathExtension.lowercased() == "usdz" }) {
+                    PlanViewerScreen(folder: u)
                 } else {
                     FolderView(folder: u)
                 }
