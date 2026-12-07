@@ -312,6 +312,7 @@ struct RoomResultView: View {
             try FloorPlanExporter.makePDF(s, title: "SƠ ĐỒ TẦNG – \(f.lastPathComponent)",
                                           url: f.appendingPathComponent("SoDoTang.pdf"))
             try DXFExporter.make(s, url: f.appendingPathComponent("SoDoTang.dxf"))
+            try? StepExporter.make(room, name: f.lastPathComponent, url: f.appendingPathComponent("SoDoTang.step"))
             try room.export(to: f.appendingPathComponent("SoDoTang3D.usdz"), exportOptions: .parametric)
             if let data = try? JSONEncoder().encode(room) {
                 try? data.write(to: f.appendingPathComponent("room.json"))
