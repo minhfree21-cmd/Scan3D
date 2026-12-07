@@ -2,6 +2,7 @@ import SwiftUI
 import RoomPlan
 import ARKit
 import QuickLook
+import AVFoundation
 
 // MARK: - Bộ quét phòng
 
@@ -76,6 +77,7 @@ struct RoomScanView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var started = false
     @State private var stopped = false
+    @State private var feed = CameraFeed()
 
     var body: some View {
         ScanChrome(mode: .floorPlan, started: started, paused: scanner.paused,
@@ -86,8 +88,11 @@ struct RoomScanView: View {
                    onClose: { dismiss() },
                    onStart: {
                        guard RoomCaptureSession.isSupported else { return }
-                       started = true
-                       scanner.start()
+                       // Tắt camera xem trước rồi mới bật quét phòng
+                       feed.stop {
+                           started = true
+                           scanner.start()
+                       }
                    },
                    onPause: { scanner.togglePause() },
                    onDone: {
@@ -99,7 +104,7 @@ struct RoomScanView: View {
             } else if started {
                 RoomCaptureRepresentable(captureView: scanner.captureView)
             } else {
-                Color.black
+                CameraPreview(feed: feed)
             }
         } overlay: {
             if stopped && scanner.result == nil {
@@ -109,7 +114,11 @@ struct RoomScanView: View {
         .navigationDestination(isPresented: $scanner.showResult) {
             if let room = scanner.result { RoomResultView(room: room) }
         }
-        .onDisappear { if started && !stopped && !scanner.showResult { scanner.stop() } }
+        .onAppear { if !started && RoomCaptureSession.isSupported { feed.start() } }
+        .onDisappear {
+            feed.stop {}
+            if started && !stopped && !scanner.showResult { scanner.stop() }
+        }
     }
 }
 
@@ -128,4 +137,52 @@ struct BigNumber: View {
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
     }
+}
+
+// MARK: - Camera xem trước (trước khi bấm ghi) — dùng AVFoundation, tắt hẳn trước khi RoomPlan chạy
+
+final class CameraFeed {
+    let session = AVCaptureSession()
+    private let q = DispatchQueue(label: "scan3d.preview")
+    private var configured = false
+
+    func start() {
+        q.async {
+            if !self.configured {
+                self.configured = true
+                self.session.beginConfiguration()
+                self.session.sessionPreset = .high
+                if let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                   let input = try? AVCaptureDeviceInput(device: dev), self.session.canAddInput(input) {
+                    self.session.addInput(input)
+                }
+                self.session.commitConfiguration()
+            }
+            if !self.session.isRunning { self.session.startRunning() }
+        }
+    }
+
+    func stop(_ done: @escaping () -> Void) {
+        q.async {
+            if self.session.isRunning { self.session.stopRunning() }
+            DispatchQueue.main.async(execute: done)
+        }
+    }
+}
+
+final class PreviewUIView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+}
+
+struct CameraPreview: UIViewRepresentable {
+    let feed: CameraFeed
+    func makeUIView(context: Context) -> PreviewUIView {
+        let v = PreviewUIView()
+        v.backgroundColor = .black
+        v.previewLayer.session = feed.session
+        v.previewLayer.videoGravity = .resizeAspectFill
+        return v
+    }
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
 }
