@@ -18,6 +18,7 @@ enum TextureBaker {
     static func bake(mesh: ColoredMesh, keyframes: [Keyframe], to dir: URL, progress: (Double) -> Void) {
         let nf = mesh.indices.count / 3
         guard nf > 0 else { return }
+        let maxSharp = keyframes.map { $0.sharp }.max() ?? 1
         var faceKF = [Int](repeating: -1, count: nf)
         var faceUV = [SIMD2<Float>](repeating: .zero, count: nf * 3)
         let chunk = max(1, nf / 40)
@@ -54,7 +55,9 @@ enum TextureBaker {
                     }
                     let ex = m.x / Float(kf.w) - 0.5
                     let ey = m.y / Float(kf.h) - 0.5
-                    let score = z * (1 + 2 * (ex * ex + ey * ey)) / facing
+                    // ưu tiên ảnh gần, chính diện, ở giữa khung và không bị rung
+                    let sharpRel = max(0.15, kf.sharp / maxSharp)
+                    let score = z * (1 + 2 * (ex * ex + ey * ey)) / (facing * sqrt(sharpRel))
                     if score < bestScore {
                         bestScore = score
                         best = k
@@ -76,7 +79,7 @@ enum TextureBaker {
         // Ảnh texture
         let used = Array(Set(faceKF.filter { $0 >= 0 })).sorted()
         for (j, k) in used.enumerated() {
-            if let data = jpeg(keyframes[k]) {
+            if let data = keyframes[k].jpeg ?? jpeg(keyframes[k]) {
                 try? data.write(to: dir.appendingPathComponent("kf\(k).jpg"))
             }
             if j % 10 == 0 { progress(0.6 + 0.15 * Double(j) / Double(max(1, used.count))) }
