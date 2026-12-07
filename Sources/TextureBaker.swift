@@ -123,6 +123,13 @@ enum TextureBaker {
         let vb = vis[k]
         if !vb.visible(c, a0) || !vb.visible(p0, a0) || !vb.visible(p1, a1) || !vb.visible(p2, a2) { return nil }
         let m = (a + b + d) / 3
+        // Ảnh chụp lúc iPhone đã trôi vị trí → độ sâu LiDAR lúc chụp không khớp lưới → bỏ (tránh chồng hình)
+        if kf.dw > 0 {
+            let du = min(kf.dw - 1, max(0, Int(m.x * Float(kf.dw) / Float(kf.w))))
+            let dv = min(kf.dh - 1, max(0, Int(m.y * Float(kf.dh) / Float(kf.h))))
+            let dd = kf.depth[dv * kf.dw + du]
+            if dd > 0 && abs(dd - z) > 0.04 + 0.02 * z { return nil }
+        }
         let ex = m.x / Float(kf.w) - 0.5, ey = m.y / Float(kf.h) - 0.5
         let sharpRel = max(0.15, kf.sharp / maxSharp)
         let s = z * (1 + 2.2 * (ex * ex + ey * ey)) / (facing * facing * sqrt(sharpRel))
