@@ -1,4 +1,5 @@
 import UIKit
+import RoomPlan
 import simd
 
 // MARK: - PDF mặt bằng (A4 ngang, nét đen)
@@ -269,5 +270,106 @@ enum MeshPlanExporter {
             row("Kích thước từng tường chi tiết:", size: 8)
             row("dùng chế độ Sơ đồ tầng.", size: 8)
         }
+    }
+}
+
+// MARK: - Xuất STEP (mở bằng SolidWorks): tường, cửa, cửa sổ, sàn, đồ vật thành khối đặc, đơn vị mm
+
+enum StepExporter {
+    static func make(_ room: CapturedRoom, name: String, url: URL) throws {
+        var out: [String] = []
+        var nid = 0
+        @discardableResult func add(_ s: String) -> Int { nid += 1; out.append("#\(nid)=\(s);"); return nid }
+        func f(_ v: Float) -> String { String(format: "%.3f", v) }
+        func clean(_ s: String) -> String {
+            s.folding(options: .diacriticInsensitive, locale: nil).replacingOccurrences(of: "đ", with: "d")
+                .replacingOccurrences(of: "Đ", with: "D").replacingOccurrences(of: "'", with: "")
+        }
+
+        let appCtx = add("APPLICATION_CONTEXT('automotive design')")
+        add("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#\(appCtx))")
+        let prodCtx = add("PRODUCT_CONTEXT('',#\(appCtx),'mechanical')")
+        let prod = add("PRODUCT('\(clean(name))','\(clean(name))','',(#\(prodCtx)))")
+        let pdf = add("PRODUCT_DEFINITION_FORMATION('','',#\(prod))")
+        let pdc = add("PRODUCT_DEFINITION_CONTEXT('part definition',#\(appCtx),'design')")
+        let pd = add("PRODUCT_DEFINITION('design','',#\(pdf),#\(pdc))")
+        let pds = add("PRODUCT_DEFINITION_SHAPE('','',#\(pd))")
+        let lenU = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+        let angU = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
+        let solU = add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
+        let unc = add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#\(lenU),'distance_accuracy_value','')")
+        let ctx = add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#\(unc)))GLOBAL_UNIT_ASSIGNED_CONTEXT((#\(lenU),#\(angU),#\(solU)))REPRESENTATION_CONTEXT('',''))")
+        let o = add("CARTESIAN_POINT('',(0.,0.,0.))")
+        let dz = add("DIRECTION('',(0.,0.,1.))")
+        let dx = add("DIRECTION('',(1.,0.,0.))")
+        let origin = add("AXIS2_PLACEMENT_3D('',#\(o),#\(dz),#\(dx))")
+
+        // Gốc toạ độ: góc thấp nhất của sàn; trục Z hướng lên (RoomPlan dùng Y hướng lên)
+        var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        func corners(_ dims: simd_float3, _ thick: Float?, _ t: simd_float4x4) -> [SIMD3<Float>] {
+            let hx = dims.x / 2, hy = dims.y / 2, hz = (thick ?? max(dims.z, 0.01)) / 2
+            return (0..<8).map { i -> SIMD3<Float> in
+                let l = SIMD4<Float>((i & 1) != 0 ? hx : -hx, (i & 2) != 0 ? hy : -hy, (i & 4) != 0 ? hz : -hz, 1)
+                let w = t * l
+                return SIMD3<Float>(w.x * 1000, -w.z * 1000, w.y * 1000)   // mm, Z lên
+            }
+        }
+        var items: [(String, [SIMD3<Float>])] = []
+        for (i, w) in room.walls.enumerated() { items.append(("Tuong \(i + 1)", corners(w.dimensions, 0.1, w.transform))) }
+        for (i, d) in room.doors.enumerated() { items.append(("Cua di \(i + 1)", corners(d.dimensions, 0.12, d.transform))) }
+        for (i, w) in room.windows.enumerated() { items.append(("Cua so \(i + 1)", corners(w.dimensions, 0.12, w.transform))) }
+        for (i, fl) in room.floors.enumerated() { items.append(("San \(i + 1)", corners(fl.dimensions, 0.02, fl.transform))) }
+        for (i, ob) in room.objects.enumerated() {
+            items.append(("\(clean(RoomSummary.name(String(describing: ob.category)))) \(i + 1)", corners(ob.dimensions, nil, ob.transform)))
+        }
+        for (_, c) in items { for p in c { minP = simd_min(minP, p) } }
+
+        // 6 mặt của hộp (chỉ số góc: bit0 = x, bit1 = y, bit2 = z)
+        let faces: [[Int]] = [[0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6], [0, 1, 3, 2], [4, 6, 7, 5]]
+        var solids: [Int] = []
+        for (label, raw) in items {
+            let c = raw.map { $0 - minP }
+            let center = c.reduce(SIMD3<Float>.zero, +) / 8
+            let pid = c.map { add("CARTESIAN_POINT('',(\(f($0.x)),\(f($0.y)),\(f($0.z))))") }
+            var faceIds: [Int] = []
+            for var q in faces {
+                var n = simd_cross(c[q[1]] - c[q[0]], c[q[2]] - c[q[0]])
+                let fc = (c[q[0]] + c[q[1]] + c[q[2]] + c[q[3]]) / 4
+                if simd_dot(n, fc - center) < 0 { q.reverse(); n = -n }
+                let ln = simd_length(n)
+                if ln < 1e-6 { continue }
+                n /= ln
+                var e = c[q[1]] - c[q[0]]
+                let le = simd_length(e)
+                if le < 1e-6 { continue }
+                e /= le
+                let loop = add("POLY_LOOP('',(\(q.map { "#\(pid[$0])" }.joined(separator: ","))))")
+                let bound = add("FACE_OUTER_BOUND('',#\(loop),.T.)")
+                let nd = add("DIRECTION('',(\(String(format: "%.6f", n.x)),\(String(format: "%.6f", n.y)),\(String(format: "%.6f", n.z))))")
+                let ed = add("DIRECTION('',(\(String(format: "%.6f", e.x)),\(String(format: "%.6f", e.y)),\(String(format: "%.6f", e.z))))")
+                let ax = add("AXIS2_PLACEMENT_3D('',#\(pid[q[0]]),#\(nd),#\(ed))")
+                let pl = add("PLANE('',#\(ax))")
+                faceIds.append(add("FACE_SURFACE('',(#\(bound)),#\(pl),.T.)"))
+            }
+            guard faceIds.count == 6 else { continue }
+            let shell = add("CLOSED_SHELL('',(\(faceIds.map { "#\($0)" }.joined(separator: ","))))")
+            solids.append(add("FACETED_BREP('\(label)',#\(shell))"))
+        }
+        let rep = add("FACETED_BREP_SHAPE_REPRESENTATION('\(clean(name))',(#\(origin)\(solids.map { ",#\($0)" }.joined())),#\(ctx))")
+        add("SHAPE_DEFINITION_REPRESENTATION(#\(pds),#\(rep))")
+        add("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#\(prod)))")
+
+        let header = """
+        ISO-10303-21;
+        HEADER;
+        FILE_DESCRIPTION(('Scan3D floor plan'),'2;1');
+        FILE_NAME('\(clean(name)).step','2026-01-01T00:00:00',('Scan3D'),(''),'Scan3D','Scan3D','');
+        FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+        ENDSEC;
+        DATA;
+
+        """
+        let text = header + out.joined(separator: "\n") + "\nENDSEC;\nEND-ISO-10303-21;\n"
+        try text.write(to: url, atomically: true, encoding: .utf8)
     }
 }
