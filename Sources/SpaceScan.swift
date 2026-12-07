@@ -61,7 +61,13 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     /// 0 = tốt, 1 = hơi nhanh, 2 = quá nhanh
     @Published var speedLevel = 0
     /// Quét kèm sơ đồ tầng (RoomPlan chạy song song như Polycam)
-    @Published var withPlan = true
+    @Published var withPlan = true {
+        didSet {
+            guard !started else { return }
+            if withPlan { if previewing { startRoom() } }
+            else { roomSession?.stop(pauseARSession: false); roomSession = nil }
+        }
+    }
     @Published var planWalls = 0
     private(set) var keyframes: [Keyframe] = []
 
@@ -109,7 +115,19 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         // Chạy luôn cấu hình quét (lưới LiDAR) để bấm ghi là có lưới ngay
         arView.session.run(config)
         previewing = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.check4K() }
+        // Bật luôn sơ đồ tầng từ lúc xem trước → bấm ghi không bị khựng
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, self.withPlan, !self.running else { return }
+            self.startRoom()
+        }
+    }
+
+    private func startRoom() {
+        guard roomSession == nil, RoomCaptureSession.isSupported else { return }
+        let rs = RoomCaptureSession(arSession: arView.session)
+        rs.delegate = self
+        roomSession = rs
+        rs.run(configuration: RoomCaptureSession.Configuration())
     }
 
     /// Nếu máy không chạy được video 4K cùng lưới LiDAR → dùng video thường
@@ -131,12 +149,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         // Giữ kiểu lưới nhiều màu của RealityKit khi quét
         arView.debugOptions.insert(.showSceneUnderstanding)
         if !previewing { arView.session.run(config) }
-        if withPlan && RoomCaptureSession.isSupported {
-            let rs = RoomCaptureSession(arSession: arView.session)
-            rs.delegate = self
-            roomSession = rs
-            rs.run(configuration: RoomCaptureSession.Configuration())
-        }
+        if withPlan { startRoom() }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         // Khóa phơi sáng & cân bằng trắng sau 1.5 s để màu các ảnh đồng đều (ít vết nối)
@@ -204,7 +217,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 
     /// Vẽ khung trắng của tường, cửa, đồ vật lên camera (giống Polycam).
     private func drawOutlines(_ room: CapturedRoom) {
-        guard roomSession != nil, Date().timeIntervalSince(lastOutline) > 0.8 else { return }
+        guard started, roomSession != nil, Date().timeIntervalSince(lastOutline) > 0.8 else { return }
         lastOutline = Date()
         planWalls = room.walls.count
         outlineRoot.children.removeAll()
@@ -259,7 +272,9 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         // RoomPlan có thể tắt lưới của phiên AR → bật lại
         if Date().timeIntervalSince(lastFix) > 3 {
             let wt = arView.session.configuration as? ARWorldTrackingConfiguration
-            if wt?.sceneReconstruction != .mesh {
+            let noDepth = frame.sceneDepth == nil && depthFixes < 2
+            if noDepth { depthFixes += 1 }
+            if wt?.sceneReconstruction != .mesh || noDepth {
                 lastFix = Date()
                 arView.session.run(config)
             }
@@ -312,13 +327,14 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         let t = frame.camera.transform
         let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let pb = frame.capturedImage
+        let dm = frame.sceneDepth?.depthMap
         let K = frame.camera.intrinsics
         let res = frame.camera.imageResolution
         let view = t.inverse
         var anc: [UUID: simd_float4x4] = [:]
         for case let a as ARMeshAnchor in frame.anchors { anc[a.identifier] = a.transform }
         queue.async { [weak self] in
-            var kf = SpaceScanner.makeKeyframe(pb: pb, depth: nil, K: K, res: res, view: view, pos: pos)
+            var kf = SpaceScanner.makeKeyframe(pb: pb, depth: dm, K: K, res: res, view: view, pos: pos)
             kf?.anchors = anc
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -335,6 +351,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     private var use4K = false   // iPhone không chạy 4K cùng lưới LiDAR → dùng video thường để lưới hiện ngay
     private var startedAt = Date()
     private var previewing = false
+    private var depthFixes = 0
     @Published var resLabel = ""
 
     static func makeKeyframe(pb: CVPixelBuffer, depth: CVPixelBuffer?, K: simd_float3x3, res: CGSize,
@@ -516,6 +533,13 @@ enum MeshColorizer {
                 let facing = simd_dot(nor, toCam)
                 if facing < 0.15 { continue }
                 if k < vis.count && !vis[k].visible(p, an) { continue }
+                // Ảnh lệch so với lưới (iPhone trôi vị trí) → độ sâu đo lúc chụp không khớp → bỏ
+                if kf.dw > 0 {
+                    let du = min(kf.dw - 1, Int(u * Float(kf.dw) / Float(kf.w)))
+                    let dv = min(kf.dh - 1, Int(v * Float(kf.dh) / Float(kf.h)))
+                    let d = kf.depth[dv * kf.dw + du]
+                    if d > 0 && abs(d - z) > 0.04 + 0.02 * z { continue }
+                }
                 let ex = u / Float(kf.w) - 0.5, ey = v / Float(kf.h) - 0.5
                 let score = z * (1 + 2.5 * (ex * ex + ey * ey)) / facing
                 // chèn vào top 3
