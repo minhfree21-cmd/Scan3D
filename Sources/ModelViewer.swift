@@ -596,13 +596,16 @@ enum TexturedOBJ {
         guard !pos.isEmpty, uv.count == pos.count else { return nil }
         var elements: [SCNGeometryElement] = []
         var mats: [SCNMaterial] = []
+        // Càng ít ảnh thì mỗi ảnh càng được giữ nét (giới hạn bộ nhớ GPU)
+        let nImg = groups.filter { $0.0.hasPrefix("m") }.count
+        let maxPx = nImg <= 50 ? 2560 : (nImg <= 90 ? 2048 : 1600)
         for (name, idx) in groups where idx.count >= 3 {
             elements.append(SCNGeometryElement(indices: idx, primitiveType: .triangles))
             let m = SCNMaterial()
             m.lightingModel = .constant
             m.cullMode = .back
             if name.hasPrefix("m"), let k = Int(name.dropFirst()),
-               let img = image(dir.appendingPathComponent("kf\(k).jpg")) {
+               let img = image(dir.appendingPathComponent("kf\(k).jpg"), maxPixel: maxPx) {
                 m.diffuse.contents = img
                 m.diffuse.mipFilter = .linear
                 m.diffuse.minificationFilter = .linear
