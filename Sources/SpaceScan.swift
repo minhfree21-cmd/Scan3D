@@ -72,7 +72,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     private var lastArea = Date.distantPast
     private var running = false
     private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
-    static let maxKeyframes = 140
+    static let maxKeyframes = 110
     static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var timer: Timer?
@@ -300,7 +300,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         let fwd = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
         let moved = simd_distance(pos, lastKFPos)
         let turned = acos(min(1, max(-1, simd_dot(fwd, lastKFFwd)))) * 180 / .pi
-        guard moved > 0.15 || turned > 12 else { return }
+        guard moved > 0.2 || turned > 15 else { return }
         lastKF = now
         lastKFPos = pos
         lastKFFwd = fwd
@@ -332,7 +332,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     }
 
     static let video4K = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution
-    private var use4K = true
+    private var use4K = false   // iPhone không chạy 4K cùng lưới LiDAR → dùng video thường để lưới hiện ngay
     private var startedAt = Date()
     private var previewing = false
     @Published var resLabel = ""
@@ -342,8 +342,8 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        // Ảnh nhỏ (~960 px) để chọn ảnh/tô màu; ảnh gốc giữ dạng JPEG làm texture
-        let step = max(1, CVPixelBufferGetWidthOfPlane(pb, 0) / 960)
+        // Ảnh nhỏ (~640 px) để chọn ảnh/tô màu; ảnh gốc giữ dạng JPEG làm texture
+        let step = max(1, CVPixelBufferGetWidthOfPlane(pb, 0) / 640)
         let W = CVPixelBufferGetWidthOfPlane(pb, 0) / step
         let H = CVPixelBufferGetHeightOfPlane(pb, 0) / step
         guard W > 0, H > 0,
