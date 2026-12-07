@@ -32,10 +32,10 @@ struct PlanViewerScreen: View {
                 } else if let n = node {
                     MeshSceneView(node: n, lit: false, topDown: topDown)
                 } else if missing {
-                    Text("Không có mô hình 3D của sơ đồ").foregroundStyle(.white.opacity(0.6))
+                    Text("Không có mô hình 3D của sơ đồ").foregroundStyle(.black.opacity(0.5))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView().tint(.black).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 // Chuyển góc nhìn 3D / mặt bằng
                 HStack(spacing: 4) {
@@ -203,7 +203,7 @@ struct PlanViewerScreen: View {
     }
 }
 
-let planBG = Color(red: 0.13, green: 0.14, blue: 0.15)
+let planBG = Color(red: 0.80, green: 0.84, blue: 0.88)
 
 // MARK: - Dựng mô hình sơ đồ tầng từ CapturedRoom (tường trắng, cửa vàng, cửa sổ xanh, sàn xám)
 
