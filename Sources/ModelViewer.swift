@@ -13,6 +13,11 @@ struct ColoredMesh {
     var normals: [SIMD3<Float>] = []
     var colors: [SIMD3<UInt8>] = []
     var indices: [UInt32] = []
+    /// Đỉnh thuộc mảnh lưới (ARMeshAnchor) nào — để bù trôi vị trí khi dán ảnh
+    var anchorIdx: [Int32] = []
+    var anchorIDs: [UUID] = []
+    var anchorNow: [simd_float4x4] = []
+    func anchor(_ v: Int) -> Int { v < anchorIdx.count ? Int(anchorIdx[v]) : 0 }
 
     var boundingSizeMM: SIMD3<Float> {
         guard var mn = positions.first else { return .zero }
@@ -27,6 +32,7 @@ struct ColoredMesh {
         map.reserveCapacity(positions.count)
         var newPos: [SIMD3<Float>] = []
         var newNor: [SIMD3<Float>] = []
+        var newAnc: [Int32] = []
         var remap = [UInt32](repeating: 0, count: positions.count)
         newPos.reserveCapacity(positions.count)
         for i in 0..<positions.count {
@@ -41,6 +47,7 @@ struct ColoredMesh {
                 remap[i] = j
                 newPos.append(p)
                 newNor.append(i < normals.count ? normals[i] : SIMD3(0, 1, 0))
+                newAnc.append(i < anchorIdx.count ? anchorIdx[i] : 0)
             }
         }
         var newIdx: [UInt32] = []
@@ -58,6 +65,7 @@ struct ColoredMesh {
         }
         indices = newIdx
         colors = []
+        if !anchorIdx.isEmpty { anchorIdx = newAnc }
     }
 
     /// Xóa các mảnh lưới rời nhỏ (bụi, nhiễu bay lơ lửng).
