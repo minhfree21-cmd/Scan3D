@@ -247,38 +247,51 @@ enum PLYIO {
 
 struct MeshSceneView: UIViewRepresentable {
     let node: SCNNode
+    var lit: Bool = false
+    var topDown: Bool = false
+
+    final class Coordinator { var topDown = false }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> SCNView {
         let v = SCNView()
         v.backgroundColor = .clear
         v.allowsCameraControl = true
         v.antialiasingMode = .multisampling4X
-        v.scene = Self.makeScene(node)
-        v.pointOfView = v.scene?.rootNode.childNode(withName: "cam", recursively: false)
-        Self.setupControl(v)
+        v.autoenablesDefaultLighting = lit
+        configure(v, context)
         return v
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        if uiView.scene?.rootNode.childNodes.first(where: { $0.name == "mesh" }) !== node {
-            uiView.scene = Self.makeScene(node)
-            uiView.pointOfView = uiView.scene?.rootNode.childNode(withName: "cam", recursively: false)
-            Self.setupControl(uiView)
+        let same = uiView.scene?.rootNode.childNodes.first(where: { $0.name == "mesh" }) === node
+        if !same || context.coordinator.topDown != topDown {
+            configure(uiView, context)
         }
     }
 
+    private func configure(_ v: SCNView, _ context: Context) {
+        context.coordinator.topDown = topDown
+        node.removeFromParentNode()
+        v.scene = Self.makeScene(node, topDown: topDown)
+        v.pointOfView = v.scene?.rootNode.childNode(withName: "cam", recursively: false)
+        Self.setupControl(v, topDown: topDown)
+    }
+
     /// Xoay kiểu bàn xoay: luôn giữ sàn ở dưới, không bị lật ngược.
-    static func setupControl(_ v: SCNView) {
+    static func setupControl(_ v: SCNView, topDown: Bool = false) {
         let c = v.defaultCameraController
-        c.interactionMode = .orbitTurntable
+        c.interactionMode = topDown ? .pan : .orbitTurntable
         c.target = SCNVector3(0, 0, 0)
         c.worldUp = SCNVector3(0, 1, 0)
         c.inertiaEnabled = true
     }
 
-    static func makeScene(_ node: SCNNode) -> SCNScene {
+    static func makeScene(_ node: SCNNode, topDown: Bool = false) -> SCNScene {
         let scene = SCNScene()
         node.name = "mesh"
+        node.scale = SCNVector3(1, 1, 1)
+        node.position = SCNVector3(0, 0, 0)
         let (mn, mx) = node.boundingBox
         let maxDim = max(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z, 0.0001)
         let s = 1 / maxDim
@@ -291,10 +304,52 @@ struct MeshSceneView: UIViewRepresentable {
         cam.camera = SCNCamera()
         cam.camera?.zNear = 0.01
         cam.camera?.zFar = 100
-        cam.position = SCNVector3(0.75, 1.1, 0.95)
-        cam.look(at: SCNVector3(0, 0, 0))
+        if topDown {
+            cam.camera?.usesOrthographicProjection = true
+            cam.camera?.orthographicScale = 0.62
+            cam.position = SCNVector3(0, 3, 0)
+            cam.eulerAngles = SCNVector3(-Float.pi / 2, 0, 0)
+        } else {
+            cam.position = SCNVector3(0.75, 1.1, 0.95)
+            cam.look(at: SCNVector3(0, 0, 0))
+        }
         scene.rootNode.addChildNode(cam)
         return scene
+    }
+}
+
+// MARK: - Thanh công cụ kiểu Polycam
+
+let viewerBG = Color(red: 0.95, green: 0.95, blue: 0.94)
+
+struct ToolCircle: View {
+    let systemName: String
+    var active = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(active ? Color.black : Color.white)
+                .frame(width: 42, height: 42)
+                .background(Circle().fill(active ? accentGreen : Color(white: 0.12)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct TabItemLabel: View {
+    let systemName: String
+    let title: String
+    var enabled = true
+    var body: some View {
+        VStack(spacing: 5) {
+            Image(systemName: systemName).font(.system(size: 19))
+            Text(title).font(.system(size: 11, weight: .medium, design: .monospaced))
+        }
+        .foregroundStyle(.white.opacity(enabled ? 1 : 0.35))
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
     }
 }
 
@@ -302,7 +357,11 @@ struct MeshSceneView: UIViewRepresentable {
 
 struct ModelViewerScreen: View {
     let folder: URL
-    @State private var node: SCNNode?
+    enum Look: Int { case photo, color, wire }
+    @State private var texNode: SCNNode?
+    @State private var colorNode: SCNNode?
+    @State private var wireNode: SCNNode?
+    @State private var look: Look = .photo
     @State private var size: SIMD3<Float>?
     @State private var triCount = 0
     @State private var title = ""
@@ -311,105 +370,135 @@ struct ModelViewerScreen: View {
     @State private var files: [URL] = []
     @State private var failed = false
     @State private var planPreview: URL?
+    @State private var showMeasure = false
+    @State private var openPlan = false
 
-    private let accent = accentGreen
+    private var node: SCNNode? {
+        switch look {
+        case .photo: return texNode ?? colorNode
+        case .color: return colorNode
+        case .wire: return wireNode
+        }
+    }
+    private var hasRoomPlan: Bool { files.contains { $0.lastPathComponent == "SoDoTang3D.usdz" } }
+    private var planPDF: URL? { files.first { $0.pathExtension.lowercased() == "pdf" } }
 
     var body: some View {
-        ZStack {
-            AppBackground()
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                viewerBG
                 if let n = node {
                     MeshSceneView(node: n)
                 } else if failed {
-                    Spacer()
-                    Text("Không đọc được bản quét").foregroundStyle(.secondary)
-                    Spacer()
+                    Text("Không đọc được bản quét").foregroundStyle(.black.opacity(0.5))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    Spacer()
-                    ProgressView("Đang mở…")
-                    Spacer()
+                    ProgressView("Đang mở…").tint(.black).foregroundStyle(.black)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                panel
+                VStack(spacing: 12) {
+                    if texNode != nil {
+                        ToolCircle(systemName: "photo", active: look == .photo) { look = .photo }
+                    }
+                    ToolCircle(systemName: "paintpalette", active: look == .color) { look = .color }
+                    ToolCircle(systemName: "cube.transparent", active: look == .wire) { look = .wire }
+                    ToolCircle(systemName: "pencil") { newName = title; renaming = true }
+                }
+                .padding(14)
+                if let sz = size {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Text(verbatim: "\(Int(sz.x.rounded())) × \(Int(sz.z.rounded())) × \(Int(sz.y.rounded())) mm")
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 9)
+                                .background(Capsule().fill(Color(white: 0.12)))
+                            Spacer()
+                        }
+                    }
+                    .padding(14)
+                }
             }
+
+            // Thanh dưới
+            HStack(spacing: 0) {
+                Button { showMeasure = true } label: { TabItemLabel(systemName: "ruler", title: "Đo lường") }
+                    .buttonStyle(.plain)
+                Button {
+                    if hasRoomPlan { openPlan = true } else if let p = planPDF { planPreview = p }
+                } label: {
+                    TabItemLabel(systemName: "square.split.bottomrightquarter", title: "Sơ đồ tầng",
+                                 enabled: hasRoomPlan || planPDF != nil)
+                }
+                .buttonStyle(.plain)
+                .disabled(!(hasRoomPlan || planPDF != nil))
+                ShareLink(items: files) {
+                    TabItemLabel(systemName: "square.and.arrow.up", title: "Xuất file", enabled: !files.isEmpty)
+                }
+                .disabled(files.isEmpty)
+            }
+            .padding(.top, 12).padding(.bottom, 6)
+            .background(Color.black.ignoresSafeArea(edges: .bottom))
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { newName = title; renaming = true } label: { Image(systemName: "pencil") }
-            }
-        }
+        .toolbarBackground(Color.black, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .alert("Đổi tên bản quét", isPresented: $renaming) {
             TextField("Tên", text: $newName)
             Button("Lưu") { FileStore.setName(newName, folder: folder); title = FileStore.name(folder) }
             Button("Hủy", role: .cancel) {}
         }
+        .sheet(isPresented: $showMeasure) { measureSheet }
+        .navigationDestination(isPresented: $openPlan) { PlanViewerScreen(folder: folder) }
         .quickLookPreview($planPreview)
         .task { await load() }
     }
 
-    private var panel: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 10) {
-                dim(size?.x, "Dài")
-                dim(size?.z, "Rộng")
-                dim(size?.y, "Cao")
-            }
-            if triCount > 0 {
-                Text("\(triCount.formatted()) tam giác · đơn vị mm")
-                    .font(.caption).foregroundStyle(.white.opacity(0.6))
-            }
-            if let plan = files.first(where: { $0.lastPathComponent == "SoDoTang.pdf" }) {
-                Button { planPreview = plan } label: {
-                    Label("Xem sơ đồ tầng", systemImage: "square.split.bottomrightquarter")
-                        .font(.headline).foregroundStyle(accentYellow)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(Capsule().fill(Color.black.opacity(0.55)))
+    private var measureSheet: some View {
+        NavigationStack {
+            List {
+                Section("Kích thước bao (mm)") {
+                    row("Dài", size?.x)
+                    row("Rộng", size?.z)
+                    row("Cao", size?.y)
                 }
-                .buttonStyle(.plain)
-            }
-            if !files.isEmpty {
-                ShareLink(items: files) {
-                    Label("Gửi file (có texture .zip)", systemImage: "square.and.arrow.up")
-                        .font(.headline).foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                        .glass(Capsule())
+                Section {
+                    HStack { Text("Số tam giác"); Spacer(); Text(verbatim: "\(triCount)").monospacedDigit() }
+                    Text("Sai số LiDAR khoảng 1–2 cm. Kích thước từng tường xem ở Sơ đồ tầng.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            .navigationTitle("Đo lường")
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .padding(20)
-        .glass(RoundedRectangle(cornerRadius: 32, style: .continuous))
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .presentationDetents([.medium])
     }
 
-    private func dim(_ v: Float?, _ label: String) -> some View {
-        VStack(spacing: 2) {
-            Text(verbatim: v.map { "\(Int($0.rounded()))" } ?? "—")
-                .font(.system(size: 30, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(accent)
-                .minimumScaleFactor(0.6)
-                .lineLimit(1)
-            Text(label).font(.caption).foregroundStyle(.white.opacity(0.65))
+    private func row(_ label: String, _ v: Float?) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(verbatim: v.map { "\(Int($0.rounded()))" } ?? "—").bold().monospacedDigit()
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.55)))
     }
 
     private func load() async {
         title = FileStore.name(folder)
         files = FileStore.files(in: folder)
-        guard node == nil else { return }
+        guard colorNode == nil else { return }
         let url = folder.appendingPathComponent("Model.ply")
         let texURL = folder.appendingPathComponent("Textured/Textured.obj")
-        let result = await Task.detached(priority: .userInitiated) { () -> (SCNNode, SIMD3<Float>, Int)? in
+        let result = await Task.detached(priority: .userInitiated) { () -> (SCNNode?, SCNNode, SCNNode, SIMD3<Float>, Int)? in
             guard let mesh = PLYIO.read(url), !mesh.indices.isEmpty else { return nil }
-            var shown = SCNNode(geometry: mesh.scnGeometry(normalColors: false))
-            // Ưu tiên bản đã dán ảnh (nét như ảnh chụp)
+            let colored = SCNNode(geometry: mesh.scnGeometry(normalColors: false))
+            let wireGeo = mesh.scnGeometry(normalColors: true)
+            for m in wireGeo.materials { m.fillMode = .lines }
+            let wire = SCNNode(geometry: wireGeo)
+            var tex: SCNNode?
+            // Bản đã dán ảnh (nét như ảnh chụp)
             if FileManager.default.fileExists(atPath: texURL.path) {
                 let asset = MDLAsset(url: texURL)
                 asset.loadTextures()
@@ -421,15 +510,18 @@ struct ModelViewerScreen: View {
                         m.cullMode = .back
                         m.diffuse.mipFilter = .linear
                     }
-                    shown = flat
+                    tex = flat
                 }
             }
-            return (shown, mesh.boundingSizeMM, mesh.indices.count / 3)
+            return (tex, colored, wire, mesh.boundingSizeMM, mesh.indices.count / 3)
         }.value
         if let r = result {
-            node = r.0
-            size = r.1
-            triCount = r.2
+            texNode = r.0
+            colorNode = r.1
+            wireNode = r.2
+            size = r.3
+            triCount = r.4
+            if texNode == nil { look = .color }
         } else {
             failed = true
         }
