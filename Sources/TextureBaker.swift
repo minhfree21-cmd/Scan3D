@@ -234,8 +234,9 @@ enum TextureBaker {
         progress(0.92)
         var groups: [Int: [Int]] = [:]
         for f in 0..<nf { groups[faceKF[f], default: []].append(f) }
-        for (k, faces) in groups.sorted(by: { $0.key < $1.key }) {
-            obj += k >= 0 ? "usemtl m\(k)\n" : "usemtl gray\n"
+        // Bỏ các mặt không ảnh nào nhìn thấy (lớp lưới thừa/chồng phía sau) để hình sạch như Polycam
+        for (k, faces) in groups.sorted(by: { $0.key < $1.key }) where k >= 0 {
+            obj += "usemtl m\(k)\n"
             for f in faces {
                 let a = f * 3 + 1
                 obj += "f \(a)/\(a) \(a + 1)/\(a + 1) \(a + 2)/\(a + 2)\n"
