@@ -606,7 +606,8 @@ enum TexturedOBJ {
         var mats: [SCNMaterial] = []
         // Càng ít ảnh thì mỗi ảnh càng được giữ nét (giới hạn bộ nhớ GPU)
         let nImg = groups.filter { $0.0.hasPrefix("m") }.count
-        let maxPx = nImg <= 50 ? 2560 : (nImg <= 90 ? 2048 : 1600)
+        // Giới hạn bộ nhớ GPU để không bị thoát app ở phòng lớn
+        let maxPx = nImg <= 30 ? 2048 : (nImg <= 60 ? 1600 : 1280)
         for (name, idx) in groups where idx.count >= 3 {
             elements.append(SCNGeometryElement(indices: idx, primitiveType: .triangles))
             let m = SCNMaterial()
