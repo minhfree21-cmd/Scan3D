@@ -47,7 +47,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     private var lastArea = Date.distantPast
     private var running = false
     private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
-    static let maxKeyframes = 180
+    static let maxKeyframes = 140
     static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var timer: Timer?
@@ -73,6 +73,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { c.sceneReconstruction = .mesh }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics.insert(.sceneDepth) }
         c.planeDetection = [.horizontal, .vertical]
+        if let f = Self.hiResFormat { c.videoFormat = f }
         return c
     }
 
@@ -241,24 +242,37 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         guard !paused, !busy, keyframes.count < Self.maxKeyframes, speedLevel < 2 else { return }
         guard case .normal = frame.camera.trackingState else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastKF) > 0.3 else { return }
+        guard now.timeIntervalSince(lastKF) > 0.45 else { return }
         let t = frame.camera.transform
         let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let fwd = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
         let moved = simd_distance(pos, lastKFPos)
         let turned = acos(min(1, max(-1, simd_dot(fwd, lastKFFwd)))) * 180 / .pi
-        guard moved > 0.12 || turned > 10 else { return }
+        guard moved > 0.15 || turned > 12 else { return }
         lastKF = now
         lastKFPos = pos
         lastKFFwd = fwd
         busy = true
+        let fallback = frame
+        // Chụp ảnh độ phân giải cao (12MP) như Polycam; nếu máy không cho thì dùng khung hình video
+        if Self.hiResFormat != nil {
+            arView.session.captureHighResolutionFrame { [weak self] hf, _ in
+                DispatchQueue.main.async { self?.process(hf ?? fallback) }
+            }
+        } else {
+            process(fallback)
+        }
+    }
+
+    private func process(_ frame: ARFrame) {
+        let t = frame.camera.transform
+        let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let pb = frame.capturedImage
-        let dm = frame.sceneDepth?.depthMap
         let K = frame.camera.intrinsics
         let res = frame.camera.imageResolution
         let view = t.inverse
         queue.async { [weak self] in
-            let kf = SpaceScanner.makeKeyframe(pb: pb, depth: dm, K: K, res: res, view: view, pos: pos)
+            let kf = SpaceScanner.makeKeyframe(pb: pb, depth: nil, K: K, res: res, view: view, pos: pos)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if let kf = kf {
@@ -270,12 +284,15 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         }
     }
 
+    static let hiResFormat = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing
+
     static func makeKeyframe(pb: CVPixelBuffer, depth: CVPixelBuffer?, K: simd_float3x3, res: CGSize,
                              view: simd_float4x4, pos: SIMD3<Float>) -> Keyframe? {
         guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        let step = 2   // 960×720: ảnh nét gấp đôi cho texture
+        // Ảnh nhỏ (~960 px) để chọn ảnh/tô màu; ảnh gốc giữ dạng JPEG làm texture
+        let step = max(1, CVPixelBufferGetWidthOfPlane(pb, 0) / 960)
         let W = CVPixelBufferGetWidthOfPlane(pb, 0) / step
         let H = CVPixelBufferGetHeightOfPlane(pb, 0) / step
         guard W > 0, H > 0,
@@ -339,7 +356,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         // JPEG độ phân giải đầy đủ
         let ci = CIImage(cvPixelBuffer: pb)
         let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                               options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.85])
+                                               options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.82])
         return Keyframe(rgb: rgb, w: W, h: H, depth: dvals, dw: dw, dh: dh,
                         fx: K[0][0] * sx, fy: K[1][1] * sy, cx: K[2][0] * sx, cy: K[2][1] * sy,
                         view: view, pos: pos, jpeg: jpg, sharp: max(sharp, 1))
@@ -420,7 +437,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 // MARK: - Tô màu lưới từ các khung hình camera
 
 enum MeshColorizer {
-    static func colorize(_ mesh: inout ColoredMesh, keyframes: [Keyframe], progress: (Double) -> Void) {
+    static func colorize(_ mesh: inout ColoredMesh, keyframes: [Keyframe], vis: [VisBuffer], progress: (Double) -> Void) {
         let n = mesh.positions.count
         var colors = [SIMD3<UInt8>](repeating: SIMD3(170, 170, 170), count: n)
         let chunk = max(1, n / 50)
@@ -441,12 +458,7 @@ enum MeshColorizer {
                 let toCam = simd_normalize(kf.pos - p)
                 let facing = simd_dot(nor, toCam)
                 if facing < 0.15 { continue }
-                if kf.dw > 0 {
-                    let du = min(kf.dw - 1, Int(u * Float(kf.dw) / Float(kf.w)))
-                    let dv = min(kf.dh - 1, Int(v * Float(kf.dh) / Float(kf.h)))
-                    let d = kf.depth[dv * kf.dw + du]
-                    if d > 0 && abs(d - z) > 0.05 + 0.03 * z { continue }
-                }
+                if k < vis.count && !vis[k].visible(p) { continue }
                 let ex = u / Float(kf.w) - 0.5, ey = v / Float(kf.h) - 0.5
                 let score = z * (1 + 2.5 * (ex * ex + ey * ey)) / facing
                 // chèn vào top 3
