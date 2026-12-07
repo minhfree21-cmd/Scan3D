@@ -4,6 +4,7 @@ import SceneKit.ModelIO
 import ModelIO
 import simd
 import QuickLook
+import ImageIO
 
 // MARK: - Lưới có màu
 
@@ -497,22 +498,8 @@ struct ModelViewerScreen: View {
             let wireGeo = mesh.scnGeometry(normalColors: true)
             for m in wireGeo.materials { m.fillMode = .lines }
             let wire = SCNNode(geometry: wireGeo)
-            var tex: SCNNode?
             // Bản đã dán ảnh (nét như ảnh chụp)
-            if FileManager.default.fileExists(atPath: texURL.path) {
-                let asset = MDLAsset(url: texURL)
-                asset.loadTextures()
-                let flat = SCNScene(mdlAsset: asset).rootNode.flattenedClone()
-                if let g = flat.geometry, !g.elements.isEmpty {
-                    for m in g.materials {
-                        m.lightingModel = .constant
-                        m.isDoubleSided = false
-                        m.cullMode = .back
-                        m.diffuse.mipFilter = .linear
-                    }
-                    tex = flat
-                }
-            }
+            let tex: SCNNode? = TexturedOBJ.load(dir: texURL.deletingLastPathComponent())
             return (tex, colored, wire, mesh.boundingSizeMM, mesh.indices.count / 3)
         }.value
         if let r = result {
@@ -525,5 +512,113 @@ struct ModelViewerScreen: View {
         } else {
             failed = true
         }
+    }
+}
+
+// MARK: - Đọc nhanh Textured.obj (định dạng do TextureBaker ghi) + ảnh texture
+
+enum TexturedOBJ {
+    /// Ảnh texture: giảm còn tối đa `maxPixel` để vừa bộ nhớ GPU, vẫn nét hơn nhiều so với màu điểm.
+    static func image(_ url: URL, maxPixel: Int = 1600) -> UIImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: false,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    static func load(dir: URL) -> SCNNode? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("Textured.obj")) else { return nil }
+        var pos: [SCNVector3] = []
+        var uv: [CGPoint] = []
+        var groups: [(String, [UInt32])] = []
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let p = raw.bindMemory(to: UInt8.self)
+            let n = p.count
+            var i = 0
+            func skipLine() { while i < n && p[i] != 10 { i += 1 }; i += 1 }
+            func skipSpaces() { while i < n && p[i] == 32 { i += 1 } }
+            func readFloat() -> Float {
+                skipSpaces()
+                var neg = false
+                if i < n && p[i] == 45 { neg = true; i += 1 }
+                var v: Double = 0
+                while i < n && p[i] >= 48 && p[i] <= 57 { v = v * 10 + Double(p[i] - 48); i += 1 }
+                if i < n && p[i] == 46 {
+                    i += 1
+                    var f = 0.1
+                    while i < n && p[i] >= 48 && p[i] <= 57 { v += Double(p[i] - 48) * f; f *= 0.1; i += 1 }
+                }
+                return Float(neg ? -v : v)
+            }
+            func readInt() -> Int {
+                skipSpaces()
+                var v = 0
+                while i < n && p[i] >= 48 && p[i] <= 57 { v = v * 10 + Int(p[i] - 48); i += 1 }
+                return v
+            }
+            while i < n {
+                let c = p[i]
+                if c == 118 && i + 1 < n && p[i + 1] == 32 {          // "v "
+                    i += 2
+                    let x = readFloat(), y = readFloat(), z = readFloat()
+                    pos.append(SCNVector3(x / 1000, y / 1000, z / 1000))
+                    skipLine()
+                } else if c == 118 && i + 1 < n && p[i + 1] == 116 {  // "vt"
+                    i += 2
+                    let u = readFloat(), v = readFloat()
+                    uv.append(CGPoint(x: CGFloat(u), y: CGFloat(v)))
+                    skipLine()
+                } else if c == 102 && i + 1 < n && p[i + 1] == 32 {   // "f "
+                    i += 2
+                    if groups.isEmpty { groups.append(("gray", [])) }
+                    for _ in 0..<3 {
+                        let a = readInt()
+                        if i < n && p[i] == 47 { i += 1; _ = readInt() }
+                        if a > 0 { groups[groups.count - 1].1.append(UInt32(a - 1)) }
+                    }
+                    skipLine()
+                } else if c == 117 {                                    // "usemtl"
+                    i += 7
+                    let s0 = i
+                    while i < n && p[i] != 10 && p[i] != 13 { i += 1 }
+                    let name = String(decoding: UnsafeBufferPointer(rebasing: p[s0..<i]), as: UTF8.self)
+                    groups.append((name.trimmingCharacters(in: .whitespaces), []))
+                    skipLine()
+                } else {
+                    skipLine()
+                }
+            }
+        }
+        guard !pos.isEmpty, uv.count == pos.count else { return nil }
+        var elements: [SCNGeometryElement] = []
+        var mats: [SCNMaterial] = []
+        for (name, idx) in groups where idx.count >= 3 {
+            elements.append(SCNGeometryElement(indices: idx, primitiveType: .triangles))
+            let m = SCNMaterial()
+            m.lightingModel = .constant
+            m.cullMode = .back
+            if name.hasPrefix("m"), let k = Int(name.dropFirst()),
+               let img = image(dir.appendingPathComponent("kf\(k).jpg")) {
+                m.diffuse.contents = img
+                m.diffuse.mipFilter = .linear
+                m.diffuse.minificationFilter = .linear
+                m.diffuse.magnificationFilter = .linear
+                m.diffuse.maxAnisotropy = 16
+                m.diffuse.wrapS = .clamp
+                m.diffuse.wrapT = .clamp
+            } else {
+                m.diffuse.contents = UIColor(white: 0.72, alpha: 1)
+            }
+            mats.append(m)
+        }
+        guard !elements.isEmpty else { return nil }
+        let g = SCNGeometry(sources: [SCNGeometrySource(vertices: pos), SCNGeometrySource(textureCoordinates: uv)],
+                            elements: elements)
+        g.materials = mats
+        return SCNNode(geometry: g)
     }
 }
