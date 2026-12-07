@@ -4,6 +4,8 @@ import SceneKit
 import RealityKit
 import AVFoundation
 import RoomPlan
+import CoreImage
+import ImageIO
 
 // MARK: - Khung hình lưu lại để tô màu
 
@@ -17,6 +19,10 @@ struct Keyframe {
     let fx: Float, fy: Float, cx: Float, cy: Float
     let view: simd_float4x4   // thế giới -> camera
     let pos: SIMD3<Float>
+    /// Ảnh gốc độ phân giải đầy đủ (1920×1440) nén JPEG — dùng làm texture nét như Polycam
+    var jpeg: Data? = nil
+    /// Độ nét (phương sai Laplacian) — ảnh bị rung sẽ thấp
+    var sharp: Float = 1
 }
 
 // MARK: - Bộ quét không gian (LiDAR)
@@ -42,6 +48,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     private var running = false
     private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
     static let maxKeyframes = 180
+    static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var timer: Timer?
     private var roomSession: RoomCaptureSession?
@@ -231,7 +238,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 
     private func handle(_ frame: ARFrame) {
         updateArea(frame)
-        guard !paused, !busy, keyframes.count < Self.maxKeyframes else { return }
+        guard !paused, !busy, keyframes.count < Self.maxKeyframes, speedLevel < 2 else { return }
         guard case .normal = frame.camera.trackingState else { return }
         let now = Date()
         guard now.timeIntervalSince(lastKF) > 0.3 else { return }
@@ -312,9 +319,30 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         }
         let sx = Float(W) / Float(res.width)
         let sy = Float(H) / Float(res.height)
+        // Độ nét: phương sai Laplacian trên ảnh xám (bước 2)
+        var sum: Double = 0, sum2: Double = 0, cnt: Double = 0
+        var yy = 2
+        while yy < H - 2 {
+            var xx = 2
+            while xx < W - 2 {
+                func L(_ x: Int, _ y: Int) -> Double {
+                    let o = (y * W + x) * 3
+                    return Double(rgb[o + 1])
+                }
+                let lap = 4 * L(xx, yy) - L(xx - 1, yy) - L(xx + 1, yy) - L(xx, yy - 1) - L(xx, yy + 1)
+                sum += lap; sum2 += lap * lap; cnt += 1
+                xx += 2
+            }
+            yy += 2
+        }
+        let sharp = cnt > 0 ? Float(sum2 / cnt - (sum / cnt) * (sum / cnt)) : 1
+        // JPEG độ phân giải đầy đủ
+        let ci = CIImage(cvPixelBuffer: pb)
+        let jpg = ciContext.jpegRepresentation(of: ci, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                                               options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.85])
         return Keyframe(rgb: rgb, w: W, h: H, depth: dvals, dw: dw, dh: dh,
                         fx: K[0][0] * sx, fy: K[1][1] * sy, cx: K[2][0] * sx, cy: K[2][1] * sy,
-                        view: view, pos: pos)
+                        view: view, pos: pos, jpeg: jpg, sharp: max(sharp, 1))
     }
 
     /// Ước tính diện tích sàn (m²) từ các tam giác nằm ngang phía dưới.
