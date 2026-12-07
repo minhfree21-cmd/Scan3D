@@ -389,15 +389,17 @@ struct SpaceScanView: View {
             await MainActor.run { stepText = "Tinh chỉnh lưới…"; progress = 0.03 }
             mesh.weld()
             mesh.removeSmallPieces()
-            await MainActor.run { stepText = "Tô màu lưới…"; progress = 0.08 }
-            MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
+            await MainActor.run { stepText = "Tính che khuất…"; progress = 0.06 }
+            let vis = VisBuffer.build(mesh: mesh, keyframes: kfs)
+            await MainActor.run { stepText = "Tô màu lưới…"; progress = 0.1 }
+            MeshColorizer.colorize(&mesh, keyframes: kfs, vis: vis) { p in
                 Task { @MainActor in progress = 0.08 + p * 0.3 }
             }
             let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
             await MainActor.run { stepText = "Dán ảnh lên lưới…" }
             let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
             try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
-            TextureBaker.bake(mesh: mesh, keyframes: kfs, to: texDir) { p in
+            TextureBaker.bake(mesh: mesh, keyframes: kfs, vis: vis, to: texDir) { p in
                 Task { @MainActor in progress = 0.38 + p * 0.42 }
             }
             await MainActor.run { stepText = "Nén texture…"; progress = 0.82 }
