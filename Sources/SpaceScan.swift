@@ -3,6 +3,7 @@ import ARKit
 import SceneKit
 import RealityKit
 import AVFoundation
+import RoomPlan
 
 // MARK: - Khung hình lưu lại để tô màu
 
@@ -20,11 +21,17 @@ struct Keyframe {
 
 // MARK: - Bộ quét không gian (LiDAR)
 
-final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
+final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate {
     let arView = ARView(frame: .zero)
     @Published var areaM2: Float = 0
     @Published var paused = false
     @Published var keyframeCount = 0
+    @Published var started = false
+    /// 0 = tốt, 1 = hơi nhanh, 2 = quá nhanh
+    @Published var speedLevel = 0
+    /// Quét kèm sơ đồ tầng (RoomPlan chạy song song như Polycam)
+    @Published var withPlan = true
+    @Published var planWalls = 0
     private(set) var keyframes: [Keyframe] = []
 
     private var lastKF = Date.distantPast
@@ -34,26 +41,55 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
     private var lastArea = Date.distantPast
     private var running = false
     private let queue = DispatchQueue(label: "scan3d.keyframe", qos: .userInitiated)
-    static let maxKeyframes = 160
+    static let maxKeyframes = 180
+
+    private var timer: Timer?
+    private var roomSession: RoomCaptureSession?
+    private var roomWait: CheckedContinuation<CapturedRoomData?, Never>?
+    private let outlineRoot = AnchorEntity(world: .zero)
+    private var lastOutline = Date.distantPast
+    private var lastFix = Date.distantPast
+    private var lastTickPos: SIMD3<Float>?
+    private var lastTickFwd = SIMD3<Float>(0, 0, -1)
+    private var lastTickTime: TimeInterval = 0
+    private var speedEMA: Float = 0
+    private var turnEMA: Float = 0
+    private lazy var edgeMesh = MeshResource.generateBox(size: SIMD3<Float>(1, 0.008, 0.008))
 
     override init() {
         super.init()
-        arView.session.delegate = self
-        // Giữ kiểu lưới nhiều màu của RealityKit khi quét
-        arView.debugOptions.insert(.showSceneUnderstanding)
+        arView.scene.addAnchor(outlineRoot)
     }
 
     private var config: ARWorldTrackingConfiguration {
         let c = ARWorldTrackingConfiguration()
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { c.sceneReconstruction = .mesh }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics.insert(.sceneDepth) }
+        c.planeDetection = [.horizontal, .vertical]
         return c
+    }
+
+    /// Chỉ mở camera để xem trước (chưa ghi).
+    func preview() {
+        guard !running else { return }
+        arView.session.run(ARWorldTrackingConfiguration())
     }
 
     func start() {
         guard !running else { return }
         running = true
+        started = true
+        // Giữ kiểu lưới nhiều màu của RealityKit khi quét
+        arView.debugOptions.insert(.showSceneUnderstanding)
         arView.session.run(config)
+        if withPlan && RoomCaptureSession.isSupported {
+            let rs = RoomCaptureSession(arSession: arView.session)
+            rs.delegate = self
+            roomSession = rs
+            rs.run(configuration: RoomCaptureSession.Configuration())
+        }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         // Khóa phơi sáng & cân bằng trắng sau 1.5 s để màu các ảnh đồng đều (ít vết nối)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             guard let dev = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
@@ -78,11 +114,122 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
 
     func stop() {
         running = false
+        timer?.invalidate()
+        timer = nil
+        outlineRoot.children.removeAll()
+        roomSession?.stop()
+        roomSession = nil
         arView.session.pause()
     }
 
-    // Mỗi khung hình camera
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    /// Dừng RoomPlan, dựng sơ đồ tầng (CapturedRoom). Phiên AR vẫn chạy.
+    @MainActor func finishPlan() async -> CapturedRoom? {
+        guard let rs = roomSession else { return nil }
+        let data: CapturedRoomData? = await withCheckedContinuation { c in
+            roomWait = c
+            rs.stop(pauseARSession: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.resumeRoom(nil) }
+        }
+        roomSession = nil
+        outlineRoot.children.removeAll()
+        guard let d = data else { return nil }
+        return try? await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: d)
+    }
+
+    private func resumeRoom(_ d: CapturedRoomData?) {
+        if let c = roomWait {
+            roomWait = nil
+            c.resume(returning: d)
+        }
+    }
+
+    // MARK: RoomPlan
+    func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
+        DispatchQueue.main.async { self.drawOutlines(room) }
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: Error?) {
+        DispatchQueue.main.async { self.resumeRoom(data) }
+    }
+
+    /// Vẽ khung trắng của tường, cửa, đồ vật lên camera (giống Polycam).
+    private func drawOutlines(_ room: CapturedRoom) {
+        guard roomSession != nil, Date().timeIntervalSince(lastOutline) > 0.8 else { return }
+        lastOutline = Date()
+        planWalls = room.walls.count
+        outlineRoot.children.removeAll()
+        let mat = UnlitMaterial(color: .white)
+        for s in room.walls + room.doors + room.windows + room.openings {
+            let e = Entity()
+            e.transform = Transform(matrix: s.transform)
+            let w = s.dimensions.x / 2, h = s.dimensions.y / 2
+            let c = [SIMD3<Float>(-w, -h, 0), SIMD3<Float>(w, -h, 0), SIMD3<Float>(w, h, 0), SIMD3<Float>(-w, h, 0)]
+            for i in 0..<4 { e.addChild(edge(c[i], c[(i + 1) % 4], mat)) }
+            outlineRoot.addChild(e)
+        }
+        for o in room.objects {
+            let e = Entity()
+            e.transform = Transform(matrix: o.transform)
+            let d = o.dimensions / 2
+            var pts: [SIMD3<Float>] = []
+            for sx in [-1, 1] as [Float] { for sy in [-1, 1] as [Float] { for sz in [-1, 1] as [Float] {
+                pts.append(SIMD3<Float>(sx * d.x, sy * d.y, sz * d.z))
+            } } }
+            for i in 0..<8 {
+                for j in (i + 1)..<8 {
+                    let diff = pts[i] - pts[j]
+                    let nz = (diff.x != 0 ? 1 : 0) + (diff.y != 0 ? 1 : 0) + (diff.z != 0 ? 1 : 0)
+                    if nz == 1 { e.addChild(edge(pts[i], pts[j], mat)) }
+                }
+            }
+            outlineRoot.addChild(e)
+        }
+    }
+
+    private func edge(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ mat: UnlitMaterial) -> ModelEntity {
+        let len = simd_distance(a, b)
+        let m = ModelEntity(mesh: edgeMesh, materials: [mat])
+        m.position = (a + b) / 2
+        m.scale = SIMD3<Float>(max(len, 0.001), 1, 1)
+        if len > 0 { m.orientation = simd_quatf(from: SIMD3<Float>(1, 0, 0), to: (b - a) / len) }
+        return m
+    }
+
+    // MARK: Mỗi 0,1 s lấy khung hình hiện tại
+    private func tick() {
+        guard running, !paused, let frame = arView.session.currentFrame else { return }
+        // RoomPlan có thể tắt depth/lưới của phiên AR → bật lại
+        if Date().timeIntervalSince(lastFix) > 2 {
+            let wt = arView.session.configuration as? ARWorldTrackingConfiguration
+            if frame.sceneDepth == nil || wt?.sceneReconstruction != .mesh {
+                lastFix = Date()
+                arView.session.run(config)
+            }
+        }
+        updateSpeed(frame)
+        handle(frame)
+    }
+
+    private func updateSpeed(_ frame: ARFrame) {
+        let t = frame.camera.transform
+        let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let fwd = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+        let now = frame.timestamp
+        if let lp = lastTickPos, now > lastTickTime {
+            let dt = Float(now - lastTickTime)
+            let v = simd_distance(pos, lp) / dt
+            let w = acos(min(1, max(-1, simd_dot(fwd, lastTickFwd)))) * 180 / .pi / dt
+            speedEMA = speedEMA * 0.7 + v * 0.3
+            turnEMA = turnEMA * 0.7 + w * 0.3
+            let lvl = (speedEMA > 0.8 || turnEMA > 80) ? 2 : (speedEMA > 0.45 || turnEMA > 45) ? 1 : 0
+            if lvl != speedLevel { speedLevel = lvl }
+        }
+        lastTickPos = pos
+        lastTickFwd = fwd
+        lastTickTime = now
+    }
+
+    private func handle(_ frame: ARFrame) {
         updateArea(frame)
         guard !paused, !busy, keyframes.count < Self.maxKeyframes else { return }
         guard case .normal = frame.camera.trackingState else { return }
@@ -121,7 +268,7 @@ final class SpaceScanner: NSObject, ObservableObject, ARSessionDelegate {
         guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        let step = 3
+        let step = 2   // 960×720: ảnh nét gấp đôi cho texture
         let W = CVPixelBufferGetWidthOfPlane(pb, 0) / step
         let H = CVPixelBufferGetHeightOfPlane(pb, 0) / step
         guard W > 0, H > 0,
@@ -331,278 +478,4 @@ struct ARViewContainer: UIViewRepresentable {
     let view: ARView
     func makeUIView(context: Context) -> ARView { view }
     func updateUIView(_ uiView: ARView, context: Context) {}
-}
-
-/// Khung màn hình quét kiểu Polycam: thanh đen trên/dưới, camera ở giữa.
-struct ScanChrome<Camera: View, Overlay: View>: View {
-    let modeTitle: String
-    let paused: Bool
-    var doneEnabled: Bool = true
-    var busy: Bool = false
-    let onClose: () -> Void
-    let onPause: () -> Void
-    let onDone: () -> Void
-    @ViewBuilder let camera: () -> Camera
-    @ViewBuilder let overlay: () -> Overlay
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                GlassCircleButton(systemName: "xmark", size: 50, action: onClose)
-            }
-            .padding(.horizontal, 20)
-            .frame(height: 74)
-
-            ZStack(alignment: .top) {
-                camera()
-                overlay()
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .padding(.horizontal, 6)
-
-            HStack(spacing: 0) {
-                VStack(spacing: 6) {
-                    HStack(spacing: 10) {
-                        Text(modeTitle).font(.subheadline.weight(.semibold))
-                        Image(systemName: "chevron.up").font(.caption.weight(.bold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 13)
-                    .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1.5))
-                    Text("Chế độ").font(.caption2).foregroundStyle(.white.opacity(0.35))
-                }
-                .frame(maxWidth: .infinity)
-
-                Button(action: onPause) {
-                    ZStack {
-                        Circle().stroke(Color.white, lineWidth: 5).frame(width: 82, height: 82)
-                        Image(systemName: paused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 92, height: 92)
-                    .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(busy)
-
-                Button(action: onDone) {
-                    HStack(spacing: 8) {
-                        if busy { ProgressView().tint(.black) } else { Image(systemName: "checkmark") }
-                        Text("Hoàn tất")
-                    }
-                    .font(.headline)
-                    .foregroundStyle(doneEnabled ? Color.black : Color.white.opacity(0.6))
-                    .padding(.horizontal, 20).padding(.vertical, 15)
-                    .background(
-                        Capsule().fill(doneEnabled
-                            ? AnyShapeStyle(LinearGradient(colors: [accentGreen, accentYellow], startPoint: .leading, endPoint: .trailing))
-                            : AnyShapeStyle(Color.clear))
-                    )
-                    .overlay(Capsule().stroke(Color.white.opacity(doneEnabled ? 0 : 0.4), lineWidth: 1.5))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(!doneEnabled || busy)
-                .frame(maxWidth: .infinity)
-            }
-            .frame(height: 150)
-        }
-        .background(Color.black.ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
-    }
-}
-
-struct SpaceScanView: View {
-    enum Phase { case scanning, review, processing, done(URL) }
-    enum Quality: String, CaseIterable { case fast = "Nhanh", detail = "Chi tiết" }
-
-    @StateObject private var scanner = SpaceScanner()
-    @Environment(\.dismiss) private var dismiss
-    @State private var phase: Phase = .scanning
-    @State private var progress: Double = 0
-    @State private var stepText = "Đang chuẩn bị…"
-    @State private var previewNode: SCNNode?
-    @State private var reviewMesh = ColoredMesh()
-    @State private var quality: Quality = .detail
-    @State private var errorText: String?
-
-    var body: some View {
-        Group {
-            switch phase {
-            case .scanning: scanningScreen
-            case .review: reviewScreen
-            case .processing: processingScreen
-            case .done(let folder): ModelViewerScreen(folder: folder)
-            }
-        }
-        .onAppear { scanner.start() }
-        .onDisappear { scanner.stop() }
-    }
-
-    private var scanningScreen: some View {
-        ScanChrome(modeTitle: "Không gian", paused: scanner.paused,
-                   onClose: { dismiss() },
-                   onPause: { scanner.togglePause() },
-                   onDone: { review() }) {
-            ARViewContainer(view: scanner.arView)
-        } overlay: {
-            VStack(alignment: .leading, spacing: 8) {
-                IslandPill(text: String(format: "≈ %.0f m²", scanner.areaM2),
-                           tint: accentYellow, systemName: "square.dashed")
-                IslandPill(text: "\(scanner.keyframeCount) ảnh", tint: accentGreen, systemName: "camera.fill")
-                if let e = errorText {
-                    IslandPill(text: e, tint: .orange, systemName: "exclamationmark.triangle.fill")
-                }
-            }
-        }
-    }
-
-    /// Bước xem lại trước khi xử lý (giống Polycam).
-    private var reviewScreen: some View {
-        ZStack {
-            Color(red: 0.07, green: 0.08, blue: 0.08).ignoresSafeArea()
-            VStack(spacing: 0) {
-                if let n = previewNode {
-                    MeshSceneView(node: n).frame(maxHeight: .infinity)
-                } else {
-                    Spacer()
-                }
-                VStack(spacing: 16) {
-                    HStack(spacing: 12) {
-                        GlassCircleButton(systemName: "xmark", size: 50) { dismiss() }
-                        Spacer()
-                        GlassCapsuleButton(title: "Quét tiếp", systemName: "plus") {
-                            previewNode = nil
-                            scanner.togglePause()
-                            phase = .scanning
-                        }
-                        Button { process() } label: {
-                            HStack(spacing: 8) { Image(systemName: "checkmark"); Text("Xử lý") }
-                                .font(.headline).foregroundStyle(.black)
-                                .padding(.horizontal, 24).padding(.vertical, 15)
-                                .background(Capsule().fill(LinearGradient(colors: [accentGreen, accentYellow],
-                                                                          startPoint: .leading, endPoint: .trailing)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    HStack(spacing: 8) {
-                        ForEach(Quality.allCases, id: \.self) { q in
-                            Button { quality = q } label: {
-                                VStack(spacing: 6) {
-                                    Image(systemName: q == .fast ? "bolt.fill" : "photo.fill")
-                                        .font(.title3)
-                                    Text(q.rawValue).font(.subheadline.weight(.semibold))
-                                    Text(q == .fast ? "Màu điểm · vài giây" : "Dán ảnh · nét như Polycam")
-                                        .font(.caption2).foregroundStyle(.white.opacity(0.6))
-                                }
-                                .foregroundStyle(quality == q ? accentGreen : .white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(quality == q ? Color.black : Color.white.opacity(0.06)))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.white.opacity(0.08)))
-                    Text("\(reviewMesh.indices.count / 3) tam giác · \(scanner.keyframeCount) ảnh · có kèm sơ đồ tầng")
-                        .font(.caption).foregroundStyle(.white.opacity(0.55))
-                }
-                .padding(18)
-                .glass(RoundedRectangle(cornerRadius: 30, style: .continuous))
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private var processingScreen: some View {
-        ZStack {
-            AppBackground()
-            VStack(spacing: 0) {
-                if let n = previewNode {
-                    MeshSceneView(node: n).frame(maxHeight: .infinity)
-                } else {
-                    Spacer()
-                }
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(stepText).font(.system(.headline, design: .rounded))
-                        Spacer()
-                        Text("\(Int(progress * 100))%")
-                            .font(.system(size: 34, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(accentGreen)
-                    }
-                    ProgressView(value: progress)
-                        .tint(accentGreen)
-                    Text("Giữ Scan3D mở khi đang xử lý")
-                        .font(.footnote).foregroundStyle(.white.opacity(0.6))
-                }
-                .padding(22)
-                .glass(RoundedRectangle(cornerRadius: 30, style: .continuous))
-                .padding(16)
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private func review() {
-        let mesh = scanner.buildMesh()
-        guard !mesh.indices.isEmpty else {
-            errorText = "Chưa có lưới, quét thêm"
-            return
-        }
-        errorText = nil
-        if !scanner.paused { scanner.togglePause() }
-        reviewMesh = mesh
-        previewNode = SCNNode(geometry: mesh.scnGeometry(normalColors: true))
-        phase = .review
-    }
-
-    private func process() {
-        let mesh = reviewMesh
-        let kfs = scanner.keyframes
-        let detail = quality == .detail
-        scanner.stop()
-        stepText = "Đang làm sạch lưới…"
-        progress = 0
-        phase = .processing
-        Task.detached(priority: .userInitiated) {
-            var mesh = mesh
-            mesh.weld()
-            mesh.removeSmallPieces()
-            await MainActor.run { stepText = "Đang tô màu…" }
-            MeshColorizer.colorize(&mesh, keyframes: kfs) { p in
-                Task { @MainActor in progress = p * (detail ? 0.35 : 0.8) }
-            }
-            let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
-            if detail {
-                await MainActor.run { stepText = "Đang dán ảnh lên bề mặt…" }
-                let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
-                try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
-                TextureBaker.bake(mesh: mesh, keyframes: kfs, to: texDir) { p in
-                    Task { @MainActor in progress = 0.35 + p * 0.5 }
-                }
-                TextureBaker.zip(texDir, to: folder.appendingPathComponent("Textured.zip"))
-            }
-            await MainActor.run { stepText = "Đang vẽ sơ đồ tầng…"; progress = 0.88 }
-            try? MeshPlanExporter.makePDF(mesh, title: "SƠ ĐỒ TẦNG – \(folder.lastPathComponent)",
-                                          url: folder.appendingPathComponent("SoDoTang.pdf"))
-            await MainActor.run { stepText = "Đang lưu file…"; progress = 0.92 }
-            try? PLYIO.write(mesh, to: folder.appendingPathComponent("Model.ply"))
-            try? mesh.writeOBJ(to: folder.appendingPathComponent("Model.obj"))
-            try? MeshIO.writeSTL(mesh.triangleSoup(), to: folder.appendingPathComponent("Model.stl"))
-            await MainActor.run {
-                progress = 1
-                phase = .done(folder)
-            }
-        }
-    }
 }
