@@ -12,6 +12,15 @@ final class RoomScanner: NSObject, ObservableObject, RoomCaptureViewDelegate {
     @Published var showResult = false
     @Published var processing = false
     private var running = false
+    private var cancelled = false
+
+    /// Dừng mà không dựng kết quả (khi đóng / đổi chế độ trước khi bấm ghi)
+    func cancel() {
+        guard running else { return }
+        cancelled = true
+        running = false
+        captureView.captureSession.stop()
+    }
 
     override init() {
         captureView = RoomCaptureView(frame: .zero)
@@ -53,10 +62,11 @@ final class RoomScanner: NSObject, ObservableObject, RoomCaptureViewDelegate {
     }
 
     func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
-        true
+        !cancelled
     }
 
     func captureView(didPresent processedResult: CapturedRoom, error: Error?) {
+        guard !cancelled else { return }
         DispatchQueue.main.async {
             self.processing = false
             self.result = processedResult
@@ -77,7 +87,6 @@ struct RoomScanView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var started = false
     @State private var stopped = false
-    @State private var feed = CameraFeed()
 
     var body: some View {
         ScanChrome(mode: .floorPlan, started: started, paused: scanner.paused,
@@ -88,11 +97,8 @@ struct RoomScanView: View {
                    onClose: { dismiss() },
                    onStart: {
                        guard RoomCaptureSession.isSupported else { return }
-                       // Tắt camera xem trước rồi mới bật quét phòng
-                       feed.stop {
-                           started = true
-                           scanner.start()
-                       }
+                       // Phiên quét đã chạy sẵn từ lúc mở màn hình → bấm ghi là quét ngay, không phải chờ
+                       started = true
                    },
                    onPause: { scanner.togglePause() },
                    onDone: {
@@ -101,10 +107,8 @@ struct RoomScanView: View {
             if !RoomCaptureSession.isSupported {
                 Text("Máy không hỗ trợ quét phòng (cần LiDAR).").foregroundStyle(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if started {
-                RoomCaptureRepresentable(captureView: scanner.captureView)
             } else {
-                CameraPreview(feed: feed)
+                RoomCaptureRepresentable(captureView: scanner.captureView)
             }
         } overlay: {
             if stopped && scanner.result == nil {
@@ -114,11 +118,9 @@ struct RoomScanView: View {
         .navigationDestination(isPresented: $scanner.showResult) {
             if let room = scanner.result { RoomResultView(room: room) }
         }
-        .onAppear { if !started && RoomCaptureSession.isSupported { feed.start() } }
-        .onDisappear {
-            feed.stop {}
-            if started && !stopped && !scanner.showResult { scanner.stop() }
-        }
+        // Bật quét phòng ngay khi mở màn hình để camera hiện liền và khởi động xong trước khi bấm ghi
+        .onAppear { if RoomCaptureSession.isSupported && !stopped { scanner.start() } }
+        .onDisappear { if !stopped && !scanner.showResult { scanner.cancel() } }
     }
 }
 
