@@ -73,7 +73,8 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { c.sceneReconstruction = .mesh }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { c.frameSemantics.insert(.sceneDepth) }
         c.planeDetection = [.horizontal, .vertical]
-        if let f = Self.hiResFormat { c.videoFormat = f }
+        // Video 4K (3840×2160): ảnh nét hơn mà KHÔNG có tiếng chụp
+        if use4K, let f = Self.video4K { c.videoFormat = f }
         return c
     }
 
@@ -87,6 +88,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         guard !running else { return }
         running = true
         started = true
+        startedAt = Date()
         // Giữ kiểu lưới nhiều màu của RealityKit khi quét
         arView.debugOptions.insert(.showSceneUnderstanding)
         arView.session.run(config)
@@ -205,11 +207,19 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 
     // MARK: Mỗi 0,1 s lấy khung hình hiện tại
     private func tick() {
-        guard running, !paused, let frame = arView.session.currentFrame else { return }
-        // RoomPlan có thể tắt depth/lưới của phiên AR → bật lại
-        if Date().timeIntervalSince(lastFix) > 2 {
+        guard running, !paused else { return }
+        guard let frame = arView.session.currentFrame else {
+            // Máy không chạy được 4K cùng lưới LiDAR → quay về video thường
+            if use4K && Date().timeIntervalSince(startedAt) > 3 {
+                use4K = false
+                arView.session.run(config)
+            }
+            return
+        }
+        // RoomPlan có thể tắt lưới của phiên AR → bật lại
+        if Date().timeIntervalSince(lastFix) > 3 {
             let wt = arView.session.configuration as? ARWorldTrackingConfiguration
-            if frame.sceneDepth == nil || wt?.sceneReconstruction != .mesh {
+            if wt?.sceneReconstruction != .mesh {
                 lastFix = Date()
                 arView.session.run(config)
             }
@@ -253,15 +263,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         lastKFPos = pos
         lastKFFwd = fwd
         busy = true
-        let fallback = frame
-        // Chụp ảnh độ phân giải cao (12MP) như Polycam; nếu máy không cho thì dùng khung hình video
-        if Self.hiResFormat != nil {
-            arView.session.captureHighResolutionFrame { [weak self] hf, _ in
-                DispatchQueue.main.async { self?.process(hf ?? fallback) }
-            }
-        } else {
-            process(fallback)
-        }
+        process(frame)
     }
 
     private func process(_ frame: ARFrame) {
@@ -284,7 +286,9 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         }
     }
 
-    static let hiResFormat = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing
+    static let video4K = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution
+    private var use4K = true
+    private var startedAt = Date()
 
     static func makeKeyframe(pb: CVPixelBuffer, depth: CVPixelBuffer?, K: simd_float3x3, res: CGSize,
                              view: simd_float4x4, pos: SIMD3<Float>) -> Keyframe? {
