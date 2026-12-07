@@ -71,138 +71,49 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
 }
 
 struct RoomScanView: View {
+    var onSwitch: ((ScanMode) -> Void)? = nil
     @StateObject private var scanner = RoomScanner()
     @Environment(\.dismiss) private var dismiss
+    @State private var started = false
     @State private var stopped = false
 
     var body: some View {
-        ScanChrome(modeTitle: "Sơ đồ tầng", paused: scanner.paused,
+        ScanChrome(mode: .floorPlan, started: started, paused: scanner.paused,
                    doneEnabled: !stopped || scanner.result != nil,
                    busy: stopped && scanner.result == nil,
+                   hint: started ? (scanner.paused ? "Đã tạm dừng" : nil) : "Nhấn nút ghi để bắt đầu quét phòng",
+                   onSwitch: onSwitch,
                    onClose: { dismiss() },
+                   onStart: {
+                       guard RoomCaptureSession.isSupported else { return }
+                       started = true
+                       scanner.start()
+                   },
                    onPause: { scanner.togglePause() },
                    onDone: {
                        if stopped { scanner.showResult = true } else { stopped = true; scanner.stop() }
                    }) {
-            if RoomCaptureSession.isSupported {
+            if !RoomCaptureSession.isSupported {
+                Text("Máy không hỗ trợ quét phòng (cần LiDAR).").foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if started {
                 RoomCaptureRepresentable(captureView: scanner.captureView)
             } else {
-                Text("Máy không hỗ trợ quét phòng (cần LiDAR).").foregroundStyle(.white)
+                Color(white: 0.05)
             }
         } overlay: {
-            if !stopped {
-                IslandPill(text: "Quét hết tường, cửa và đồ vật", tint: accentYellow, systemName: "figure.walk")
-            } else if scanner.result == nil {
-                IslandPill(text: "Đang dựng mô hình…", tint: accentGreen, systemName: "hourglass")
+            if stopped && scanner.result == nil {
+                WhitePill(text: "Đang dựng mô hình…", systemName: "hourglass")
             }
         }
-        .onAppear { if RoomCaptureSession.isSupported && !stopped { scanner.start() } }
         .navigationDestination(isPresented: $scanner.showResult) {
             if let room = scanner.result { RoomResultView(room: room) }
         }
+        .onDisappear { if started && !stopped && !scanner.showResult { scanner.stop() } }
     }
 }
 
-// MARK: - Kết quả
-
-struct RoomResultView: View {
-    let room: CapturedRoom
-    @State private var summary: RoomSummary?
-    @State private var files: [URL] = []
-    @State private var usdz: URL?
-    @State private var preview: URL?
-    @State private var errorText: String?
-
-    var body: some View {
-        List {
-            if let s = summary {
-                Section {
-                    HStack {
-                        BigNumber(value: mmText(s.height), unit: "mm", label: "Chiều cao trần")
-                        Spacer()
-                        BigNumber(value: String(format: "%.2f", s.floorArea), unit: "m²", label: "Diện tích sàn")
-                    }
-                    .padding(.vertical, 6)
-                }
-                Section("Tường (dài, mm)") {
-                    ForEach(Array(s.walls.enumerated()), id: \.offset) { i, w in
-                        HStack { Text("T\(i + 1)"); Spacer(); Text(mmText(w.length)).monospacedDigit().bold() }
-                    }
-                }
-                if !s.doors.isEmpty {
-                    Section("Cửa đi (rộng, mm)") {
-                        ForEach(Array(s.doors.enumerated()), id: \.offset) { i, d in
-                            HStack { Text("Cửa \(i + 1)"); Spacer(); Text(mmText(d.length)).monospacedDigit() }
-                        }
-                    }
-                }
-                if !s.windows.isEmpty {
-                    Section("Cửa sổ (rộng, mm)") {
-                        ForEach(Array(s.windows.enumerated()), id: \.offset) { i, d in
-                            HStack { Text("Cửa sổ \(i + 1)"); Spacer(); Text(mmText(d.length)).monospacedDigit() }
-                        }
-                    }
-                }
-                if !s.objects.isEmpty {
-                    Section("Đồ vật (D × R × C, mm)") {
-                        ForEach(Array(s.objects.enumerated()), id: \.offset) { _, o in
-                            HStack {
-                                Text(o.name); Spacer()
-                                Text("\(mmText(o.size.x)) × \(mmText(o.size.z)) × \(mmText(o.size.y))")
-                                    .monospacedDigit().font(.callout)
-                            }
-                        }
-                    }
-                }
-                Section("Xuất file") {
-                    if let u = usdz {
-                        Button { preview = u } label: { Label("Xem mô hình 3D", systemImage: "cube") }
-                    }
-                    if !files.isEmpty {
-                        ShareLink(items: files) {
-                            Label("Gửi PDF + DXF + USDZ (AirDrop, Zalo…)", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                    Text("Đã lưu trong app Tệp → Scan3D. Sai số LiDAR khoảng 1–2 cm.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-            } else {
-                ProgressView("Đang tính kích thước…")
-            }
-            if let e = errorText {
-                Text(e).foregroundStyle(.red)
-            }
-        }
-        .scrollContentBackground(.hidden)
-        .background(AppBackground())
-        .navigationTitle("Kết quả")
-        .quickLookPreview($preview)
-        .task { await build() }
-    }
-
-    private func build() async {
-        guard summary == nil else { return }
-        let s = RoomSummary(room: room)
-        summary = s
-        let folder = FileStore.newFolder(prefix: ScanMode.floorPlan.folderPrefix)
-        var out: [URL] = []
-        do {
-            let pdf = folder.appendingPathComponent("MatBang.pdf")
-            try FloorPlanExporter.makePDF(s, title: "MẶT BẰNG – \(folder.lastPathComponent)", url: pdf)
-            out.append(pdf)
-            let dxf = folder.appendingPathComponent("MatBang.dxf")
-            try DXFExporter.make(s, url: dxf)
-            out.append(dxf)
-            let model = folder.appendingPathComponent("Phong3D.usdz")
-            try room.export(to: model, exportOptions: .parametric)
-            out.append(model)
-            usdz = model
-        } catch {
-            errorText = "Lỗi xuất file: \(error.localizedDescription)"
-        }
-        files = out
-    }
-}
+// MARK: - Kết quả: xem PlanViewer.swift
 
 struct BigNumber: View {
     let value: String
