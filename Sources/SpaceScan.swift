@@ -23,6 +23,31 @@ struct Keyframe {
     var jpeg: Data? = nil
     /// Độ nét (phương sai Laplacian) — ảnh bị rung sẽ thấp
     var sharp: Float = 1
+    /// Vị trí các mảnh lưới lúc chụp — ARKit hay chỉnh lại vị trí lưới về sau (trôi), dùng để bù
+    var anchors: [UUID: simd_float4x4] = [:]
+}
+
+/// Bù trôi: ma trận thế giới→camera của từng ảnh, tính riêng cho từng mảnh lưới.
+enum AnchorFix {
+    static func views(mesh: ColoredMesh, kfs: [Keyframe]) -> [[simd_float4x4]] {
+        let na = max(1, mesh.anchorIDs.count)
+        return kfs.map { kf -> [simd_float4x4] in
+            (0..<na).map { a -> simd_float4x4 in
+                guard a < mesh.anchorIDs.count, a < mesh.anchorNow.count,
+                      let cap = kf.anchors[mesh.anchorIDs[a]] else { return kf.view }
+                return kf.view * cap * mesh.anchorNow[a].inverse
+            }
+        }
+    }
+
+    static func camPos(_ views: [[simd_float4x4]]) -> [[SIMD3<Float>]] {
+        views.map { row -> [SIMD3<Float>] in
+            row.map { v -> SIMD3<Float> in
+                let c = v.inverse.columns.3
+                return SIMD3<Float>(c.x, c.y, c.z)
+            }
+        }
+    }
 }
 
 // MARK: - Bộ quét không gian (LiDAR)
@@ -81,7 +106,21 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     /// Chỉ mở camera để xem trước (chưa ghi).
     func preview() {
         guard !running else { return }
-        arView.session.run(ARWorldTrackingConfiguration())
+        // Chạy luôn cấu hình quét (lưới LiDAR) để bấm ghi là có lưới ngay
+        arView.session.run(config)
+        previewing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.check4K() }
+    }
+
+    /// Nếu máy không chạy được video 4K cùng lưới LiDAR → dùng video thường
+    private func check4K() {
+        guard use4K else { return }
+        let f = arView.session.currentFrame
+        let hasMesh = f?.anchors.contains { $0 is ARMeshAnchor } ?? false
+        if f == nil || !hasMesh {
+            use4K = false
+            arView.session.run(config)
+        }
     }
 
     func start() {
@@ -91,7 +130,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         startedAt = Date()
         // Giữ kiểu lưới nhiều màu của RealityKit khi quét
         arView.debugOptions.insert(.showSceneUnderstanding)
-        arView.session.run(config)
+        if !previewing { arView.session.run(config) }
         if withPlan && RoomCaptureSession.isSupported {
             let rs = RoomCaptureSession(arSession: arView.session)
             rs.delegate = self
@@ -124,6 +163,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 
     func stop() {
         running = false
+        previewing = false
         timer?.invalidate()
         timer = nil
         outlineRoot.children.removeAll()
@@ -224,6 +264,8 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
                 arView.session.run(config)
             }
         }
+        let lbl = frame.camera.imageResolution.width >= 3000 ? "4K" : "HD"
+        if lbl != resLabel { resLabel = lbl }
         updateSpeed(frame)
         handle(frame)
     }
@@ -273,8 +315,11 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
         let K = frame.camera.intrinsics
         let res = frame.camera.imageResolution
         let view = t.inverse
+        var anc: [UUID: simd_float4x4] = [:]
+        for case let a as ARMeshAnchor in frame.anchors { anc[a.identifier] = a.transform }
         queue.async { [weak self] in
-            let kf = SpaceScanner.makeKeyframe(pb: pb, depth: nil, K: K, res: res, view: view, pos: pos)
+            var kf = SpaceScanner.makeKeyframe(pb: pb, depth: nil, K: K, res: res, view: view, pos: pos)
+            kf?.anchors = anc
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if let kf = kf {
@@ -289,6 +334,8 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
     static let video4K = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution
     private var use4K = true
     private var startedAt = Date()
+    private var previewing = false
+    @Published var resLabel = ""
 
     static func makeKeyframe(pb: CVPixelBuffer, depth: CVPixelBuffer?, K: simd_float3x3, res: CGSize,
                              view: simd_float4x4, pos: SIMD3<Float>) -> Keyframe? {
@@ -411,6 +458,9 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
             guard f.indexCountPerPrimitive == 3 else { continue }
             let base = UInt32(mesh.positions.count)
             let t = a.transform
+            let ai = Int32(mesh.anchorIDs.count)
+            mesh.anchorIDs.append(a.identifier)
+            mesh.anchorNow.append(t)
             let rot = simd_float3x3(SIMD3(t.columns.0.x, t.columns.0.y, t.columns.0.z),
                                     SIMD3(t.columns.1.x, t.columns.1.y, t.columns.1.z),
                                     SIMD3(t.columns.2.x, t.columns.2.y, t.columns.2.z))
@@ -424,6 +474,7 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
                 let n = rot * SIMD3<Float>(np[0], np[1], np[2])
                 let l = simd_length(n)
                 mesh.normals.append(l > 0 ? n / l : SIMD3(0, 1, 0))
+                mesh.anchorIdx.append(ai)
             }
             let fb = f.buffer.contents()
             for k in 0..<(f.count * 3) {
@@ -441,7 +492,8 @@ final class SpaceScanner: NSObject, ObservableObject, RoomCaptureSessionDelegate
 // MARK: - Tô màu lưới từ các khung hình camera
 
 enum MeshColorizer {
-    static func colorize(_ mesh: inout ColoredMesh, keyframes: [Keyframe], vis: [VisBuffer], progress: (Double) -> Void) {
+    static func colorize(_ mesh: inout ColoredMesh, keyframes: [Keyframe], views: [[simd_float4x4]], cams: [[SIMD3<Float>]],
+                         vis: [VisBuffer], progress: (Double) -> Void) {
         let n = mesh.positions.count
         var colors = [SIMD3<UInt8>](repeating: SIMD3(170, 170, 170), count: n)
         let chunk = max(1, n / 50)
@@ -452,17 +504,18 @@ enum MeshColorizer {
             var bestS = [Float.greatestFiniteMagnitude, .greatestFiniteMagnitude, .greatestFiniteMagnitude]
             var bestU: [Float] = [0, 0, 0]
             var bestV: [Float] = [0, 0, 0]
+            let an = mesh.anchor(i)
             for (k, kf) in keyframes.enumerated() {
-                let pc = kf.view * SIMD4<Float>(p.x, p.y, p.z, 1)
+                let pc = views[k][an] * SIMD4<Float>(p.x, p.y, p.z, 1)
                 let z = -pc.z
                 if z < 0.1 || z > 5 { continue }
                 let u = kf.fx * pc.x / z + kf.cx
                 let v = kf.fy * (-pc.y) / z + kf.cy
                 if u < 0 || v < 0 || u >= Float(kf.w - 1) || v >= Float(kf.h - 1) { continue }
-                let toCam = simd_normalize(kf.pos - p)
+                let toCam = simd_normalize(cams[k][an] - p)
                 let facing = simd_dot(nor, toCam)
                 if facing < 0.15 { continue }
-                if k < vis.count && !vis[k].visible(p) { continue }
+                if k < vis.count && !vis[k].visible(p, an) { continue }
                 let ex = u / Float(kf.w) - 0.5, ey = v / Float(kf.h) - 0.5
                 let score = z * (1 + 2.5 * (ex * ex + ey * ey)) / facing
                 // chèn vào top 3
