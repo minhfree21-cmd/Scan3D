@@ -416,6 +416,7 @@ struct SpaceScanView: View {
                 try? FloorPlanExporter.makePDF(s, title: "SƠ ĐỒ TẦNG – \(folder.lastPathComponent)",
                                                url: folder.appendingPathComponent("SoDoTang.pdf"))
                 try? DXFExporter.make(s, url: folder.appendingPathComponent("SoDoTang.dxf"))
+                try? StepExporter.make(room, name: folder.lastPathComponent, url: folder.appendingPathComponent("SoDoTang.step"))
                 try? room.export(to: folder.appendingPathComponent("SoDoTang3D.usdz"), exportOptions: .parametric)
                 if let data = try? JSONEncoder().encode(room) {
                     try? data.write(to: folder.appendingPathComponent("room.json"))
