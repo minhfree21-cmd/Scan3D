@@ -7,11 +7,11 @@ struct VisBuffer {
     static let W = 240, H = 180
     var z: [Float]
     let fx: Float, fy: Float, cx: Float, cy: Float
-    let view: simd_float4x4
+    let views: [simd_float4x4]   // theo từng mảnh lưới (đã bù trôi)
 
-    /// true nếu điểm p (thế giới) nhìn thấy được từ ảnh này
-    func visible(_ p: SIMD3<Float>) -> Bool {
-        let pc = view * SIMD4<Float>(p.x, p.y, p.z, 1)
+    /// true nếu điểm p (thế giới, thuộc mảnh lưới a) nhìn thấy được từ ảnh này
+    func visible(_ p: SIMD3<Float>, _ a: Int) -> Bool {
+        let pc = views[a] * SIMD4<Float>(p.x, p.y, p.z, 1)
         let d = -pc.z
         if d < 0.08 { return false }
         let x = Int(fx * pc.x / d + cx), y = Int(fy * (-pc.y) / d + cy)
@@ -23,7 +23,7 @@ struct VisBuffer {
         return d <= zmin + 0.03 + 0.02 * d
     }
 
-    static func build(mesh: ColoredMesh, keyframes: [Keyframe]) -> [VisBuffer] {
+    static func build(mesh: ColoredMesh, keyframes: [Keyframe], views: [[simd_float4x4]]) -> [VisBuffer] {
         let nv = mesh.positions.count, nf = mesh.indices.count / 3
         var out = [VisBuffer?](repeating: nil, count: keyframes.count)
         let lock = NSLock()
@@ -35,7 +35,7 @@ struct VisBuffer {
             var px = [Float](repeating: 0, count: nv), py = [Float](repeating: 0, count: nv), pz = [Float](repeating: -1, count: nv)
             for i in 0..<nv {
                 let p = mesh.positions[i]
-                let pc = kf.view * SIMD4<Float>(p.x, p.y, p.z, 1)
+                let pc = views[k][mesh.anchor(i)] * SIMD4<Float>(p.x, p.y, p.z, 1)
                 let d = -pc.z
                 if d > 0.05 && d < 8 {
                     pz[i] = d
@@ -77,7 +77,7 @@ struct VisBuffer {
                     }
                 }
             }
-            let vb = VisBuffer(z: zb, fx: fx, fy: fy, cx: cx, cy: cy, view: kf.view)
+            let vb = VisBuffer(z: zb, fx: fx, fy: fy, cx: cx, cy: cy, views: views[k])
             lock.lock(); out[k] = vb; lock.unlock()
         }
         return out.map { $0! }
@@ -87,8 +87,8 @@ struct VisBuffer {
 /// "Dán ảnh" lên lưới giống Polycam: mỗi tam giác lấy ảnh camera rõ nhất làm texture,
 /// kiểm tra che khuất bằng bộ đệm độ sâu, và ưu tiên dùng chung ảnh với các tam giác bên cạnh để bớt vết nối.
 enum TextureBaker {
-    private static func project(_ kf: Keyframe, _ p: SIMD3<Float>) -> SIMD2<Float>? {
-        let pc = kf.view * SIMD4<Float>(p.x, p.y, p.z, 1)
+    private static func project(_ kf: Keyframe, _ v: simd_float4x4, _ p: SIMD3<Float>) -> SIMD2<Float>? {
+        let pc = v * SIMD4<Float>(p.x, p.y, p.z, 1)
         let z = -pc.z
         if z < 0.1 { return nil }
         let u = kf.fx * pc.x / z + kf.cx
@@ -98,8 +98,8 @@ enum TextureBaker {
     }
 
     /// Điểm của ảnh k cho tam giác f (càng nhỏ càng tốt); nil nếu không dùng được.
-    private static func score(_ f: Int, _ k: Int, mesh: ColoredMesh, kfs: [Keyframe], vis: [VisBuffer],
-                              maxSharp: Float) -> (Float, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)? {
+    private static func score(_ f: Int, _ k: Int, mesh: ColoredMesh, kfs: [Keyframe], views: [[simd_float4x4]],
+                              cams: [[SIMD3<Float>]], vis: [VisBuffer], maxSharp: Float) -> (Float, SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)? {
         let i0 = Int(mesh.indices[f * 3]), i1 = Int(mesh.indices[f * 3 + 1]), i2 = Int(mesh.indices[f * 3 + 2])
         let p0 = mesh.positions[i0], p1 = mesh.positions[i1], p2 = mesh.positions[i2]
         var n = simd_cross(p1 - p0, p2 - p0)
@@ -112,14 +112,16 @@ enum TextureBaker {
         }
         let c = (p0 + p1 + p2) / 3
         let kf = kfs[k]
-        let pc = kf.view * SIMD4<Float>(c.x, c.y, c.z, 1)
+        let a0 = mesh.anchor(i0), a1 = mesh.anchor(i1), a2 = mesh.anchor(i2)
+        let pc = views[k][a0] * SIMD4<Float>(c.x, c.y, c.z, 1)
         let z = -pc.z
         if z < 0.15 || z > 4.5 { return nil }
-        let facing = simd_dot(n, simd_normalize(kf.pos - c))
+        let facing = simd_dot(n, simd_normalize(cams[k][a0] - c))
         if facing < 0.3 { return nil }
-        guard let a = project(kf, p0), let b = project(kf, p1), let d = project(kf, p2) else { return nil }
+        guard let a = project(kf, views[k][a0], p0), let b = project(kf, views[k][a1], p1),
+              let d = project(kf, views[k][a2], p2) else { return nil }
         let vb = vis[k]
-        if !vb.visible(c) || !vb.visible(p0) || !vb.visible(p1) || !vb.visible(p2) { return nil }
+        if !vb.visible(c, a0) || !vb.visible(p0, a0) || !vb.visible(p1, a1) || !vb.visible(p2, a2) { return nil }
         let m = (a + b + d) / 3
         let ex = m.x / Float(kf.w) - 0.5, ey = m.y / Float(kf.h) - 0.5
         let sharpRel = max(0.15, kf.sharp / maxSharp)
@@ -129,7 +131,8 @@ enum TextureBaker {
     }
 
     /// Ghi Textured.obj + Textured.mtl + ảnh JPG vào thư mục `dir` (đơn vị mm).
-    static func bake(mesh: ColoredMesh, keyframes: [Keyframe], vis: [VisBuffer], to dir: URL, progress: (Double) -> Void) {
+    static func bake(mesh: ColoredMesh, keyframes: [Keyframe], views: [[simd_float4x4]], cams: [[SIMD3<Float>]],
+                     vis: [VisBuffer], to dir: URL, progress: (Double) -> Void) {
         let nf = mesh.indices.count / 3
         guard nf > 0, vis.count == keyframes.count else { return }
         let maxSharp = keyframes.map { $0.sharp }.max() ?? 1
@@ -151,7 +154,7 @@ enum TextureBaker {
                         if lo >= hi { return }
                         for f in lo..<hi {
                             for k in 0..<keyframes.count {
-                                if let r = score(f, k, mesh: mesh, kfs: keyframes, vis: vis, maxSharp: maxSharp), r.0 < sB[f] {
+                                if let r = score(f, k, mesh: mesh, kfs: keyframes, views: views, cams: cams, vis: vis, maxSharp: maxSharp), r.0 < sB[f] {
                                     sB[f] = r.0
                                     kfB[f] = k
                                     uvB[f * 3] = r.1; uvB[f * 3 + 1] = r.2; uvB[f * 3 + 2] = r.3
@@ -188,7 +191,7 @@ enum TextureBaker {
                 guard let top = counts.max(by: { $0.value < $1.value }) else { continue }
                 let k = top.key
                 if k == faceKF[f] || top.value * 2 < total { continue }
-                if let r = score(f, k, mesh: mesh, kfs: keyframes, vis: vis, maxSharp: maxSharp),
+                if let r = score(f, k, mesh: mesh, kfs: keyframes, views: views, cams: cams, vis: vis, maxSharp: maxSharp),
                    faceKF[f] < 0 || r.0 <= faceS[f] * 1.8 {
                     faceS[f] = r.0
                     faceKF[f] = k
