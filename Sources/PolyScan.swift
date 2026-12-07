@@ -301,8 +301,11 @@ struct SpaceScanView: View {
                 .buttonStyle(.plain)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    WhitePill(text: scanner.areaM2 < 0.5 ? "est … m²" : String(format: "est %.0f m²", scanner.areaM2),
-                              systemName: "square.dashed")
+                    HStack(spacing: 6) {
+                        WhitePill(text: scanner.areaM2 < 0.5 ? "est … m²" : String(format: "est %.0f m²", scanner.areaM2),
+                                  systemName: "square.dashed")
+                        if !scanner.resLabel.isEmpty { WhitePill(text: scanner.resLabel) }
+                    }
                     if scanner.withPlan && scanner.planWalls > 0 {
                         WhitePill(text: "\(scanner.planWalls) tường", systemName: "square.split.bottomrightquarter")
                     }
@@ -390,16 +393,18 @@ struct SpaceScanView: View {
             mesh.weld()
             mesh.removeSmallPieces()
             await MainActor.run { stepText = "Tính che khuất…"; progress = 0.06 }
-            let vis = VisBuffer.build(mesh: mesh, keyframes: kfs)
+            let views = AnchorFix.views(mesh: mesh, kfs: kfs)
+            let cams = AnchorFix.camPos(views)
+            let vis = VisBuffer.build(mesh: mesh, keyframes: kfs, views: views)
             await MainActor.run { stepText = "Tô màu lưới…"; progress = 0.1 }
-            MeshColorizer.colorize(&mesh, keyframes: kfs, vis: vis) { p in
+            MeshColorizer.colorize(&mesh, keyframes: kfs, views: views, cams: cams, vis: vis) { p in
                 Task { @MainActor in progress = 0.08 + p * 0.3 }
             }
             let folder = FileStore.newFolder(prefix: ScanMode.space3D.folderPrefix)
             await MainActor.run { stepText = "Dán ảnh lên lưới…" }
             let texDir = folder.appendingPathComponent("Textured", isDirectory: true)
             try? FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
-            TextureBaker.bake(mesh: mesh, keyframes: kfs, vis: vis, to: texDir) { p in
+            TextureBaker.bake(mesh: mesh, keyframes: kfs, views: views, cams: cams, vis: vis, to: texDir) { p in
                 Task { @MainActor in progress = 0.38 + p * 0.42 }
             }
             await MainActor.run { stepText = "Nén texture…"; progress = 0.82 }
