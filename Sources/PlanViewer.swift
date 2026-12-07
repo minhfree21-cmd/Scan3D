@@ -2,6 +2,7 @@ import SwiftUI
 import SceneKit
 import RoomPlan
 import QuickLook
+import PDFKit
 
 // MARK: - Xem sơ đồ tầng kiểu Polycam (mô hình 3D trắng + đo lường + mặt bằng + xuất)
 
@@ -24,14 +25,17 @@ struct PlanViewerScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .topTrailing) {
-                viewerBG
-                if let n = node {
-                    MeshSceneView(node: n, lit: true, topDown: topDown)
+                planBG
+                if topDown, let p = pdf {
+                    PDFKitView(url: p)
+                        .padding(.top, 62).padding(.bottom, 54)
+                } else if let n = node {
+                    MeshSceneView(node: n, lit: false, topDown: topDown)
                 } else if missing {
-                    Text("Không có mô hình 3D của sơ đồ").foregroundStyle(.black.opacity(0.5))
+                    Text("Không có mô hình 3D của sơ đồ").foregroundStyle(.white.opacity(0.6))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ProgressView().tint(.black).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 // Chuyển góc nhìn 3D / mặt bằng
                 HStack(spacing: 4) {
@@ -173,23 +177,107 @@ struct PlanViewerScreen: View {
         files = FileStore.files(in: folder)
         guard node == nil else { return }
         let jsonURL = folder.appendingPathComponent("room.json")
-        if let data = try? Data(contentsOf: jsonURL),
-           let room = try? JSONDecoder().decode(CapturedRoom.self, from: data) {
-            summary = RoomSummary(room: room)
-        }
-        guard let u = usdz, let scene = try? SCNScene(url: u) else { missing = true; return }
-        let n = scene.rootNode.flattenedClone()
-        // Tô trắng/xám nhạt giống Polycam
-        n.enumerateHierarchy { child, _ in
-            for m in child.geometry?.materials ?? [] {
-                m.lightingModel = .physicallyBased
-                m.diffuse.contents = UIColor(white: 0.93, alpha: 1)
-                m.roughness.contents = 0.9
-                m.metalness.contents = 0.0
-                m.isDoubleSided = true
+        let usdzURL = usdz
+        let r = await Task.detached(priority: .userInitiated) { () -> (RoomSummary?, SCNNode?) in
+            if let data = try? Data(contentsOf: jsonURL),
+               let room = try? JSONDecoder().decode(CapturedRoom.self, from: data) {
+                return (RoomSummary(room: room), PlanModel.node(room))
             }
+            // Bản quét cũ: chỉ có USDZ
+            guard let u = usdzURL, let scene = try? SCNScene(url: u) else { return (nil, nil) }
+            let n = scene.rootNode.flattenedClone()
+            n.enumerateHierarchy { child, _ in
+                for m in child.geometry?.materials ?? [] {
+                    m.lightingModel = .lambert
+                    m.diffuse.contents = UIColor(white: 0.93, alpha: 1)
+                    m.isDoubleSided = true
+                }
+            }
+            let holder = SCNNode()
+            holder.addChildNode(n)
+            PlanModel.addLights(holder)
+            return (nil, holder)
+        }.value
+        summary = r.0
+        if let n = r.1 { node = n } else { missing = true }
+    }
+}
+
+let planBG = Color(red: 0.13, green: 0.14, blue: 0.15)
+
+// MARK: - Dựng mô hình sơ đồ tầng từ CapturedRoom (tường trắng, cửa vàng, cửa sổ xanh, sàn xám)
+
+enum PlanModel {
+    static func mat(_ c: UIColor) -> SCNMaterial {
+        let m = SCNMaterial()
+        m.lightingModel = .lambert
+        m.diffuse.contents = c
+        return m
+    }
+
+    static func box(_ dims: simd_float3, thick: Float? = nil, _ t: simd_float4x4, _ c: UIColor) -> SCNNode {
+        let b = SCNBox(width: CGFloat(dims.x), height: CGFloat(dims.y),
+                       length: CGFloat(thick ?? max(dims.z, 0.01)), chamferRadius: 0)
+        b.materials = [mat(c)]
+        let n = SCNNode(geometry: b)
+        n.simdTransform = t
+        return n
+    }
+
+    static func addLights(_ root: SCNNode) {
+        let amb = SCNNode()
+        amb.light = SCNLight()
+        amb.light?.type = .ambient
+        amb.light?.intensity = 550
+        root.addChildNode(amb)
+        let sun = SCNNode()
+        sun.light = SCNLight()
+        sun.light?.type = .directional
+        sun.light?.intensity = 750
+        sun.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 5, 0)
+        root.addChildNode(sun)
+    }
+
+    static func node(_ room: CapturedRoom) -> SCNNode {
+        let content = SCNNode()
+        let wallC = UIColor(white: 0.97, alpha: 1)
+        for w in room.walls { content.addChildNode(box(w.dimensions, thick: 0.1, w.transform, wallC)) }
+        for d in room.doors {
+            content.addChildNode(box(d.dimensions, thick: 0.12, d.transform, UIColor(red: 1, green: 0.8, blue: 0.25, alpha: 1)))
         }
-        node = n
+        for w in room.windows {
+            content.addChildNode(box(w.dimensions, thick: 0.12, w.transform, UIColor(red: 0.45, green: 0.75, blue: 1, alpha: 1)))
+        }
+        for f in room.floors {
+            content.addChildNode(box(f.dimensions, thick: 0.02, f.transform, UIColor(white: 0.58, alpha: 1)))
+        }
+        for o in room.objects {
+            content.addChildNode(box(o.dimensions, o.transform, UIColor(red: 0.55, green: 0.85, blue: 0.6, alpha: 1)))
+        }
+        // Xoay cho tường dài nhất nằm ngang
+        if let w = room.walls.max(by: { $0.dimensions.x < $1.dimensions.x }) {
+            let t = w.transform
+            content.eulerAngles.y = atan2(t.columns.0.z, t.columns.0.x)
+        }
+        let holder = SCNNode()
+        holder.addChildNode(content)
+        addLights(holder)
+        return holder
+    }
+}
+
+struct PDFKitView: UIViewRepresentable {
+    let url: URL
+    func makeUIView(context: Context) -> PDFView {
+        let v = PDFView()
+        v.autoScales = true
+        v.displayMode = .singlePage
+        v.backgroundColor = .clear
+        v.document = PDFDocument(url: url)
+        return v
+    }
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document?.documentURL != url { uiView.document = PDFDocument(url: url) }
     }
 }
 
