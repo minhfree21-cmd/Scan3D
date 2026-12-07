@@ -2,7 +2,6 @@ import SwiftUI
 import RoomPlan
 import ARKit
 import QuickLook
-import RealityKit
 
 // MARK: - Bộ quét phòng
 
@@ -77,7 +76,6 @@ struct RoomScanView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var started = false
     @State private var stopped = false
-    @State private var preview = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
 
     var body: some View {
         ScanChrome(mode: .floorPlan, started: started, paused: scanner.paused,
@@ -88,7 +86,6 @@ struct RoomScanView: View {
                    onClose: { dismiss() },
                    onStart: {
                        guard RoomCaptureSession.isSupported else { return }
-                       preview.session.pause()
                        started = true
                        scanner.start()
                    },
@@ -102,8 +99,7 @@ struct RoomScanView: View {
             } else if started {
                 RoomCaptureRepresentable(captureView: scanner.captureView)
             } else {
-                // Xem trước camera trước khi bấm ghi
-                ARViewContainer(view: preview)
+                Color.black
             }
         } overlay: {
             if stopped && scanner.result == nil {
@@ -113,11 +109,7 @@ struct RoomScanView: View {
         .navigationDestination(isPresented: $scanner.showResult) {
             if let room = scanner.result { RoomResultView(room: room) }
         }
-        .onAppear { if !started && RoomCaptureSession.isSupported { preview.session.run(ARWorldTrackingConfiguration()) } }
-        .onDisappear {
-            preview.session.pause()
-            if started && !stopped && !scanner.showResult { scanner.stop() }
-        }
+        .onDisappear { if started && !stopped && !scanner.showResult { scanner.stop() } }
     }
 }
 
