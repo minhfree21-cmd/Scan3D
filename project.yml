@@ -13,6 +13,9 @@ targets:
       path: Support/Info.plist
       properties:
         CFBundleDisplayName: "Scan3D"
+        CFBundleDevelopmentRegion: vi
+        CFBundleLocalizations: [vi]
+        CFBundleAllowMixedLocalizations: true
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
         NSCameraUsageDescription: "Ứng dụng cần camera và LiDAR để quét 3D."
